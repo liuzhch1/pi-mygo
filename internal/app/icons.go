@@ -1,0 +1,61 @@
+package app
+
+import "github.com/egoist/mygo/ui"
+
+type iconName int
+
+const (
+	iconPlus iconName = iota
+	iconFolder
+	iconFolderOpen
+	iconChevronDown
+	iconChevronRight
+	iconArrowUp
+	iconStop
+	iconCheck
+	iconCompose
+	iconCopy
+	iconBranch
+	iconArchive
+	iconPanelLeft
+)
+
+const iconStyle = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`
+
+var iconDocuments = [...][]byte{
+	iconPlus:         []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M12 5v14M5 12h14"/></svg>`),
+	iconFolder:       []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`),
+	iconFolderOpen:   []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M6 14l1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>`),
+	iconChevronDown:  []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="m6 9 6 6 6-6"/></svg>`),
+	iconChevronRight: []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="m9 6 6 6-6 6"/></svg>`),
+	iconArrowUp:      []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M12 19V5m-6 6 6-6 6 6"/></svg>`),
+	iconStop:         []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>`),
+	iconCheck:        []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="m5 12.5 4.2 4.2L19 7"/></svg>`),
+	iconCompose:      []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 20h4L18.2 9.8a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4"/></svg>`),
+	iconCopy:         []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M9 9h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>`),
+	iconBranch:       []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g ` + iconStyle + `><path d="M6 3v12M18 9a9 9 0 0 1-9 9"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></g></svg>`),
+	iconArchive:      []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 5.5h16v4H4zM5.5 9.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-8M9.5 13h5"/></svg>`),
+	iconPanelLeft:    []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 4.5h16a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V6A1.5 1.5 0 0 1 4 4.5zM9 4.5v15"/></svg>`),
+}
+
+var iconSVGs = func() [iconPanelLeft + 1]*ui.SVG {
+	var result [iconPanelLeft + 1]*ui.SVG
+	for name, data := range iconDocuments {
+		result[name] = ui.MustParseSVG(data)
+	}
+	return result
+}()
+
+func icon(c *ui.Context, name iconName, size float32, tint ui.Color) ui.Element {
+	if name < 0 || int(name) >= len(iconSVGs) {
+		return ui.Box(c).Size(size, size)
+	}
+	return ui.Icon(c, iconSVGs[name]).Size(size, size).TextColor(tint)
+}
+
+func glyphButton(c *ui.Context, name iconName, label, tooltip string) ui.Element {
+	button := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Size(26, 26).Radius(6).Center()
+	hoverBackground(c, button)
+	button.Children(func() { icon(c, name, 15, c.Theme().TextMuted) })
+	return button
+}

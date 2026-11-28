@@ -1,0 +1,68 @@
+# Pi with MyGo
+
+A native desktop interface for the [pi coding agent](https://github.com/earendil-works/pi), built with [MyGo](https://mygo.run). It uses MyGo's native UI rather than a webview.
+
+## Requirements
+
+- Go 1.27 or later.
+- `pi` installed for the current user.
+- macOS 12 or later, Windows, or Linux with GTK 3.
+
+The app searches `PATH`, npm, nvm, fnm, bun, pnpm, mise, and Homebrew locations for `pi`. It runs `pi --mode rpc` and uses your existing pi configuration.
+
+## Develop
+
+```sh
+go tool mygo dev
+```
+
+MyGo rebuilds and restarts the app when Go code changes.
+
+## Verify
+
+```sh
+go tool mygo vet .
+CGO_ENABLED=0 go test ./...
+```
+
+## Build
+
+```sh
+go tool mygo build
+open "build/darwin-arm64/Pi.app"
+```
+
+The build path depends on your platform. Run `go tool mygo build -h` for cross-compilation and packaging options.
+
+## What it does
+
+- Discovers new projects from `~/.pi/agent/sessions` on every launch.
+- Adds and removes project folders without changing pi's session files.
+- Shows recent chats, reveals older chats, and archives chats in app-owned state.
+- Loads existing history directly from session files.
+- Streams assistant Markdown, thinking, tool calls, and tool output.
+- Keeps background turns running when you switch chats.
+- Pages older transcript entries into view.
+- Selects models and thinking levels from your pi configuration.
+- Copies and edits sent messages. Editing branches and resends the revised message.
+- Forks a conversation from an assistant response.
+- Shows the session branch tree and switches branches while pi is idle.
+- Shows the current project's Git branch.
+- Saves projects, archive state, sidebar size, and window geometry across launches.
+
+The app writes its state to MyGo's per-user data directory. Its branch commands are installed at `~/.pi/pi-mygo/branch-extension.mjs`. Pi session files remain under `~/.pi/agent/sessions`.
+
+## Keyboard shortcuts
+
+- `Cmd+B` on macOS or `Ctrl+B` elsewhere toggles the sidebar.
+- `Cmd+N` on macOS or `Ctrl+N` elsewhere creates a chat in the current project.
+- `Enter` sends a message. `Shift+Enter` inserts a new line.
+- `Escape` cancels message editing.
+
+Right-click a project, chat, or message for its context menu.
+
+## Layout
+
+- `main.go` creates the native window and application lifecycle.
+- `internal/app` owns the interface, chat state, and background jobs.
+- `internal/pi` implements the RPC client, session reader, and executable lookup.

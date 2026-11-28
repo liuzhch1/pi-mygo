@@ -1,0 +1,7 @@
+{
+  "name": "Pi",
+  "identifier": "com.liuzhch1.pi-mygo",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": { "minimumSystemVersion": "12.0" }
+}
