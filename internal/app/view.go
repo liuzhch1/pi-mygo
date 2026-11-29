@@ -180,7 +180,7 @@ func (a *app) projectRow(c *ui.Context, project Project, p palette) {
 	})
 	if row.Clicked() {
 		a.expandedProjects[project.Path] = !expanded
-		if a.activeProject != project.Path {
+		if a.activeSession == "" && a.activeProject != project.Path {
 			a.newChat(project.Path)
 		} else {
 			a.persist()
