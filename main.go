@@ -18,7 +18,7 @@ func main() {
 			a.StorePath = filepath.Join(dir, "state.json")
 		}
 		a.Window = mygo.NewWindow(mygo.WindowOptions{
-			Title: "Pi", Width: 1180, Height: 820, MinWidth: 900, MinHeight: 600,
+			Title: "Pi", Width: 1180, Height: 820, MinWidth: 600, MinHeight: 600,
 			StateKey: "main", TitleBarStyle: mygo.TitleBarHidden, TitleBarHeight: 48,
 			TrafficLightPosition: &mygo.Point{X: 20, Y: 17},
 			Content:              ui.View(a.View),

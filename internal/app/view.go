@@ -14,13 +14,22 @@ import (
 	"github.com/liuzhch1/pi-mygo/internal/pi"
 )
 
-const contentMaxWidth = 860
+const (
+	contentMaxWidth = 860
+
+	sidebarMinWidth        float32 = 190
+	sidebarMaxWidth        float32 = 440
+	sidebarMinContentWidth float32 = 520
+	sidebarAutoShowGap     float32 = 40
+)
 
 func (a *app) View(c *ui.Context) {
 	p := applyTheme(c)
 	a.updateMarkdownTheme(c)
+	width, _ := c.Size()
+	a.autoHideSidebar(width)
 	if c.Shortcut(ui.Cmd, ui.KeyB) {
-		a.sidebarOpen = !a.sidebarOpen
+		a.toggleSidebar()
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyN) && a.activeProject != "" {
 		a.newChat(a.activeProject)
@@ -43,8 +52,10 @@ func (a *app) View(c *ui.Context) {
 	root := ui.Row(c).Fill().Background(c.Theme().Background).AlignItems(ui.Stretch)
 	root.Children(func() {
 		if a.sidebarOpen {
+			a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
 			if a.activeProject != "" {
 				ui.Split(c, &a.sidebarWidth, func() { a.sidebar(c, p) }, func() { a.content(c, p) }).SplitReset(278).Grow(1)
+				a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
 			} else {
 				a.sidebar(c, p)
 				a.content(c, p)
@@ -55,6 +66,38 @@ func (a *app) View(c *ui.Context) {
 	})
 	if a.addOpen {
 		a.addProjectDialog(c)
+	}
+}
+
+func clampSidebarWidth(width float32) float32 {
+	return min(max(width, sidebarMinWidth), sidebarMaxWidth)
+}
+
+func (a *app) toggleSidebar() {
+	a.sidebarOpen = !a.sidebarOpen
+	a.sidebarAutoHidden = false
+}
+
+func (a *app) autoHideSidebar(windowWidth float32) {
+	hideBelow := a.sidebarWidth + sidebarMinContentWidth
+	showAbove := hideBelow + sidebarAutoShowGap
+	switch {
+	case windowWidth < hideBelow:
+		if !a.windowWasNarrow {
+			if a.sidebarOpen {
+				a.sidebarOpen = false
+				a.sidebarAutoHidden = true
+			}
+			a.windowWasNarrow = true
+		}
+	case windowWidth >= showAbove:
+		if a.windowWasNarrow {
+			if a.sidebarAutoHidden {
+				a.sidebarOpen = true
+				a.sidebarAutoHidden = false
+			}
+			a.windowWasNarrow = false
+		}
 	}
 }
 
@@ -276,7 +319,7 @@ func (a *app) chatHeader(c *ui.Context, chat *chatState, p palette) {
 		}
 		toggle := glyphButton(c, iconPanelLeft, toggleLabel, toggleLabel+" · Cmd+B")
 		if toggle.Clicked() {
-			a.sidebarOpen = !a.sidebarOpen
+			a.toggleSidebar()
 		}
 		ui.Row(c).Grow(1).MinWidth(0).Gap(7).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, projectName).FontSize(13).Bold().SingleLine()

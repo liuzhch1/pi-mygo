@@ -193,19 +193,21 @@ func (a *App) update(fn func()) {
 type app struct {
 	win *mygo.Window
 
-	storePath        string
-	projects         []Project
-	removedProjects  map[string]bool
-	sessions         map[string][]pi.Session
-	expandedProjects map[string]bool
-	archivedSessions map[string]bool
-	showAllSessions  map[string]bool
-	activeProject    string
-	activeSession    string
-	draftChatID      string
-	booted           bool
-	sidebarOpen      bool
-	sidebarWidth     float32
+	storePath         string
+	projects          []Project
+	removedProjects   map[string]bool
+	sessions          map[string][]pi.Session
+	expandedProjects  map[string]bool
+	archivedSessions  map[string]bool
+	showAllSessions   map[string]bool
+	activeProject     string
+	activeSession     string
+	draftChatID       string
+	booted            bool
+	sidebarOpen       bool
+	sidebarWidth      float32
+	sidebarAutoHidden bool
+	windowWasNarrow   bool
 
 	draftFocus      ui.Handle
 	models          []pi.Model
@@ -345,7 +347,7 @@ func (a *app) loadPersisted() {
 			if !seen[a.activeProject] {
 				a.activeProject, a.activeSession = "", ""
 			}
-			if state.SidebarWidth >= 190 && state.SidebarWidth <= 440 {
+			if state.SidebarWidth >= sidebarMinWidth && state.SidebarWidth <= sidebarMaxWidth {
 				a.sidebarWidth = state.SidebarWidth
 			}
 			for _, draft := range state.InputDrafts {
