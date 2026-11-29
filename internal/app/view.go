@@ -802,6 +802,18 @@ func durationLabel(milliseconds float64) string {
 	if milliseconds < 1000 {
 		return fmt.Sprintf("%dms", max(1, int(milliseconds+0.5)))
 	}
+	seconds := int(milliseconds/1000 + 0.5)
+	hours, minutes, seconds := seconds/3600, seconds%3600/60, seconds%60
+	switch {
+	case hours > 0 && minutes > 0:
+		return fmt.Sprintf("%dh %dm", hours, minutes)
+	case hours > 0:
+		return fmt.Sprintf("%dh", hours)
+	case minutes > 0 && seconds > 0:
+		return fmt.Sprintf("%dm %ds", minutes, seconds)
+	case minutes > 0:
+		return fmt.Sprintf("%dm", minutes)
+	}
 	return fmt.Sprintf("%.1fs", milliseconds/1000)
 }
 
