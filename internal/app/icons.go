@@ -18,6 +18,8 @@ const (
 	iconBranch
 	iconArchive
 	iconPanelLeft
+	iconSteer
+	iconTrash
 )
 
 const iconStyle = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`
@@ -36,10 +38,12 @@ var iconDocuments = [...][]byte{
 	iconBranch:       []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g ` + iconStyle + `><path d="M6 3v12M18 9a9 9 0 0 1-9 9"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></g></svg>`),
 	iconArchive:      []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 5.5h16v4H4zM5.5 9.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-8M9.5 13h5"/></svg>`),
 	iconPanelLeft:    []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 4.5h16a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V6A1.5 1.5 0 0 1 4 4.5zM9 4.5v15"/></svg>`),
+	iconSteer:        []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M9.5 5.5 5 10l4.5 4.5M5 10h8.5a5.5 5.5 0 0 1 5.5 5.5v3"/></svg>`),
+	iconTrash:        []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 6.5h16M9.5 6.5V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5M6.5 6.5l.8 12.2a1.5 1.5 0 0 0 1.5 1.3h6.4a1.5 1.5 0 0 0 1.5-1.3l.8-12.2M10.5 10.5v6M13.5 10.5v6"/></svg>`),
 }
 
-var iconSVGs = func() [iconPanelLeft + 1]*ui.SVG {
-	var result [iconPanelLeft + 1]*ui.SVG
+var iconSVGs = func() [iconTrash + 1]*ui.SVG {
+	var result [iconTrash + 1]*ui.SVG
 	for name, data := range iconDocuments {
 		result[name] = ui.MustParseSVG(data)
 	}

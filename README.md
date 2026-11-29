@@ -42,6 +42,7 @@ The build path depends on your platform. Run `go tool mygo build -h` for cross-c
 - Loads existing history directly from session files.
 - Streams assistant Markdown, thinking, tool calls, and tool output.
 - Keeps background turns running when you switch chats.
+- Steers a running turn with an immediate user bubble marked Queued until pi delivers it, or queues a follow-up for after it finishes. The follow-up queue shows above the composer, one row per message with a Steer that sends it ahead of the queue and its own edit and delete, and scrolls to the newest when it outgrows its box. Nothing queued is lost to a stop, a quit or pi exiting: it survives a restart and goes with the chat's next turn.
 - Pages older transcript entries into view.
 - Selects models and thinking levels from your pi configuration.
 - Copies and edits sent messages. Editing branches and resends the revised message.
@@ -56,8 +57,9 @@ The app writes its state to MyGo's per-user data directory. Its branch commands 
 
 - `Cmd+B` on macOS or `Ctrl+B` elsewhere toggles the sidebar.
 - `Cmd+N` on macOS or `Ctrl+N` elsewhere creates a chat in the current project.
-- `Enter` sends a message. `Shift+Enter` inserts a new line.
-- `Escape` cancels message editing.
+- `Enter` sends a message. While pi is working, it steers the current turn instead. `Shift+Enter` inserts a new line.
+- `Alt+Enter` queues a follow-up for after the current turn finishes, and while pi is idle it inserts a new line as `Shift+Enter` does. `Cmd+Enter` on macOS or `Ctrl+Enter` elsewhere does the same.
+- `Escape` cancels message editing. While pi is working it stops the turn instead: the queue waits in the queue for the next turn, then pi aborts. The send button becomes the stop button while pi works; steering and queueing are keyboard-only.
 
 Right-click a project, chat, or message for its context menu.
 

@@ -260,6 +260,7 @@ type SessionState struct {
 	ThinkingLevel string `json:"thinkingLevel,omitempty"`
 	IsStreaming   bool   `json:"isStreaming,omitempty"`
 	IsCompacting  bool   `json:"isCompacting,omitempty"`
+	PendingCount  int    `json:"pendingMessageCount,omitempty"`
 }
 
 type Catalog struct {
@@ -400,6 +401,8 @@ type Event struct {
 	Success               bool            `json:"success"`
 	ErrorMessage          string          `json:"errorMessage"`
 	Name                  string          `json:"name"`
+	Steering              []string        `json:"steering"`
+	FollowUp              []string        `json:"followUp"`
 }
 
 type ToolRun struct {

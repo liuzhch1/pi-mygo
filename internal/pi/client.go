@@ -559,6 +559,30 @@ func (c *Client) Do(ctx context.Context, command string, arguments map[string]an
 	}
 }
 
+// Prompt sends text and queues it for the running turn when behavior is
+// "steer" or "followUp". pi ignores the behavior when idle, so the race settles
+// as a fresh run. Pending queue state arrives as queue_update events.
+func (c *Client) Prompt(ctx context.Context, text, behavior string) error {
+	arguments := map[string]any{"message": text}
+	if behavior != "" {
+		arguments["streamingBehavior"] = behavior
+	}
+	return c.Do(ctx, "prompt", arguments, nil)
+}
+
+// Queue is the pending steering and follow-up text pi holds.
+type Queue struct {
+	Steering []string `json:"steering"`
+	FollowUp []string `json:"followUp"`
+}
+
+// ClearQueue drops pending steering and follow-up messages and returns their text.
+func (c *Client) ClearQueue(ctx context.Context) (Queue, error) {
+	var queue Queue
+	err := c.Do(ctx, "clear_queue", nil, &queue)
+	return queue, err
+}
+
 func (c *Client) Close() {
 	c.mu.Lock()
 	if c.closed {

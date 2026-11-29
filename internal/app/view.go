@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -24,8 +25,15 @@ func (a *app) View(c *ui.Context) {
 	if c.Shortcut(ui.Cmd, ui.KeyN) && a.activeProject != "" {
 		a.newChat(a.activeProject)
 	}
-	if c.Shortcut(0, ui.KeyEscape) && a.edit != nil && !a.edit.Saving {
-		a.edit = nil
+	if c.Shortcut(0, ui.KeyEscape) {
+		switch chat := a.activeChat(); {
+		case a.edit != nil && !a.edit.Saving:
+			a.edit = nil
+		case chat != nil && chat.Running:
+			// Stopping keys off the same shortcut the composer hints at; the
+			// queue waits for the next turn, then pi aborts.
+			a.stop(chat)
+		}
 	}
 	if !a.copiedMessageIDEmpty() && time.Since(a.copiedAt) > 1200*time.Millisecond {
 		a.copiedMessageID = ""
@@ -278,7 +286,14 @@ func (a *app) chatHeader(c *ui.Context, chat *chatState, p palette) {
 		})
 		if chat.Loading || chat.Running {
 			ui.Spinner(c).Size(11, 11)
-			ui.Text(c, firstNonempty(chat.Status, map[bool]string{true: "Loading", false: "Working"}[chat.Loading])).FontSize(11).TextColor(p.faint)
+			label := chat.Status
+			if label == "" {
+				label = "Working"
+				if chat.Loading {
+					label = "Loading"
+				}
+			}
+			ui.Text(c, label).FontSize(11).TextColor(p.faint)
 		}
 		if chat != a.blankChat && chat.Path != "" {
 			a.branchPicker(c, chat)
@@ -374,6 +389,7 @@ func (a *app) conversation(c *ui.Context, chat *chatState) {
 
 func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 	t := c.Theme()
+	pendingSteer := chat.isPendingSteer(message.ID)
 	if a.edit != nil && a.edit.MessageID == message.ID && a.edit.ChatID == chat.ID {
 		ui.Column(c).Gap(8).Padding(10, 13, 8, 13).Radius(17).Background(t.Surface).Children(func() {
 			input := ui.TextAreaBase(c.Key("edit-"+chat.ID+"-"+message.ID), &a.edit.Draft).Label("Edit message").Lines(1, 8).FillWidth().Padding(2).AutoFocus()
@@ -410,11 +426,14 @@ func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 				if m.Item("Copy message").Chosen() {
 					a.copyMessage(message)
 				}
-				if m.Item("Edit message").Disabled(chat.Running || chat.Loading).Chosen() {
+				if m.Item("Edit message").Disabled(chat.Running || chat.Loading || pendingSteer).Chosen() {
 					a.beginEdit(chat, message)
 				}
 			})
 			ui.Row(c).Gap(2).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+				if pendingSteer {
+					ui.Text(c, "Queued for the next step").FontSize(10.5).TextColor(t.TextMuted).Margin(0, 0, 0, 3)
+				}
 				copyIcon := iconCopy
 				if a.copiedMessageID == message.ID {
 					copyIcon = iconCheck
@@ -426,7 +445,7 @@ func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 				if copy.Clicked() {
 					a.copyMessage(message)
 				}
-				edit := glyphButton(c, iconCompose, "Edit message", "Edit").Disabled(chat.Running || chat.Loading)
+				edit := glyphButton(c, iconCompose, "Edit message", "Edit").Disabled(chat.Running || chat.Loading || pendingSteer)
 				if !hovered {
 					edit.Invisible()
 				}
@@ -840,12 +859,25 @@ func (a *app) noteMessage(c *ui.Context, message pi.Message) {
 func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 	t := c.Theme()
 	enabled := chat != a.blankChat && a.activeProject != ""
+	// submit routes one composer action: steer the running turn, queue after
+	// it, or start a fresh turn when idle.
+	submit := func(text string, after bool) {
+		switch {
+		case !chat.Running:
+			a.send(chat, text)
+		case after:
+			a.followUp(chat, text)
+		default:
+			a.steer(chat, text)
+		}
+	}
 	ui.Column(c).Padding(8, 22, 22, 22).Children(func() {
 		ui.Row(c).Justify(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).MaxWidth(contentMaxWidth).Children(func() {
 				if chat.Error != "" {
 					ui.Text(c, chat.Error).FontSize(12).TextColor(t.Danger).FillWidth().Padding(0, 2, 8, 2)
 				}
+				a.queueBar(c, chat, p)
 				ui.Column(c).Padding(7, 10).Radius(18).Background(p.field).Border(1, t.Border).Shadow(0, 8, 28, 0, ui.RGBA(0, 0, 0, 0.07)).Children(func() {
 					placeholder := "Ask pi to build, debug, or explain…"
 					for _, project := range a.projects {
@@ -853,16 +885,43 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 							placeholder = "Ask pi about " + project.Name + "…"
 						}
 					}
+					if chat.Running {
+						placeholder = "Steer this turn · Enter sends, Alt+Enter queues after"
+					}
 					input := ui.TextAreaBase(c.Key("composer-"+chat.ID), &chat.InputDraft).Label("Message pi").Placeholder(placeholder).Lines(1, 8).FillWidth().MinHeight(26).MaxHeight(140).Padding(5, 4).Bind(&a.draftFocus)
-					input.Background(ui.Transparent).Border(0, ui.Transparent).Disabled(!enabled || chat.Running || chat.Loading)
+					// Only a box with no chat takes no input: a turn that is still starting
+					// keeps the focus, the caret and what the user types for it.
+					input.Background(ui.Transparent).Border(0, ui.Transparent).Disabled(!enabled)
 					if input.Changed() {
 						a.scheduleDraftPersist()
 					}
+					if chat.draftCaretEnd {
+						// Text put back in the box, as an edited queued message, leaves
+						// the caret after it rather than before it.
+						chat.draftCaretEnd = false
+						caret := len([]rune(chat.InputDraft))
+						input.SetTextSelection(caret, caret)
+						a.draftFocus.Focus()
+					}
 					input.OnTextKey(func(k ui.TextKey) bool {
-						if k.Key == ui.KeyEnter && k.Mods == 0 && enabled && !chat.Running && !chat.Loading {
+						if k.Key != ui.KeyEnter {
+							return false
+						}
+						if !enabled || chat.Loading || chat.Starting {
+							// The text of a turn that pi has not taken yet stays in the
+							// draft; swallowing Enter keeps it from adding a line break.
+							return true
+						}
+						switch {
+						case k.Mods == 0:
 							text := k.Text()
 							k.SetText("")
-							a.send(chat, text)
+							submit(text, false)
+							return true
+						case (k.Mods == ui.Alt || k.Mods == ui.Super || k.Mods == ui.Ctrl) && chat.Running:
+							text := k.Text()
+							k.SetText("")
+							submit(text, true)
 							return true
 						}
 						return false
@@ -878,22 +937,83 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 						}
 						ui.Spacer(c)
 						if chat.Running {
-							send := ui.ButtonBase(c).Label("Stop").Tooltip("Stop the current turn").Size(30, 30).Radius(15).Background(t.Text)
-							send.Children(func() { icon(c, iconStop, 13, t.Background) })
-							if send.Clicked() {
+							// The send button turns into stop; steering and queueing stay
+							// on the keyboard.
+							stop := ui.ButtonBase(c).Label("Stop").Tooltip("Stop · Esc").Size(30, 30).Radius(15).Background(t.Text)
+							stop.Children(func() { icon(c, iconStop, 14, t.Background) })
+							if stop.Clicked() {
 								a.stop(chat)
 							}
 						} else {
-							send := ui.ButtonBase(c).Label("Send").Tooltip("Send · Enter").Size(30, 30).Radius(15).Background(t.Text).Disabled(!enabled || strings.TrimSpace(chat.InputDraft) == "" || chat.Loading)
+							empty := strings.TrimSpace(chat.InputDraft) == ""
+							send := ui.ButtonBase(c).Label("Send").Tooltip("Send · Enter").Size(30, 30).Radius(15).Background(t.Text).Disabled(!enabled || empty || chat.Loading)
 							send.Children(func() { icon(c, iconArrowUp, 15, t.Background) })
 							if send.Clicked() {
-								a.send(chat, chat.InputDraft)
+								submit(chat.InputDraft, false)
 							}
 						}
 					})
 				})
 			})
 		})
+	})
+}
+
+const queueRowHeight = float32(34)
+
+// queueBar shows what waits for the turn above the composer, as one card a
+// little narrower than the box it sits on: a row per message with the steer
+// that sends it now, an edit and a delete.
+func (a *app) queueBar(c *ui.Context, chat *chatState, p palette) {
+	rows := chat.queuedRows()
+	if len(rows) == 0 {
+		return
+	}
+	t := c.Theme()
+	// More rows than fit scroll, so the card keeps the composer its room, and
+	// the newest message stays in view as the queue grows.
+	const maxRows = 5
+	visible := len(rows)
+	if visible > maxRows {
+		visible = maxRows
+	}
+	if chat.queueScroll.Y >= chat.queueScroll.MaxY {
+		chat.queueScroll.Y = math.MaxFloat32
+	}
+	ui.Row(c).Justify(ui.Center).PaddingX(26).Children(func() {
+		// The card has no bottom edge or corners: it goes straight down behind
+		// the composer it belongs to.
+		panel := ui.Column(c).FillWidth().Radius(14, 14, 0, 0).Background(p.field).BorderWidth(1, 1, 0, 1).BorderColor(t.Border)
+		panel.Children(func() {
+			ui.Scroll(c).TrackScroll(&chat.queueScroll).Height(float32(visible) * queueRowHeight).Children(func() {
+				ui.Column(c).Children(func() {
+					for _, row := range rows {
+						a.queueRow(c, chat, p, row)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *app) queueRow(c *ui.Context, chat *chatState, p palette, row queuedRow) {
+	t := c.Theme()
+	text := strings.Join(strings.Fields(row.Text), " ")
+	line := ui.Row(c).MinHeight(queueRowHeight).Gap(6).AlignItems(ui.Center).PaddingX(12)
+	if text != "" {
+		line.Tooltip(text)
+	}
+	line.Children(func() {
+		icon(c, iconSteer, 13, p.faint)
+		ui.Text(c, text).FontSize(12.5).TextColor(t.TextMuted).SingleLine().Grow(1).MinWidth(0)
+		// Deferred: a row that goes away in the pass that clicked it takes the
+		// focus with it, before the composer can take it back.
+		textButton(c, "Steer").AlignSelf(ui.Center).Tooltip("Send this message as a steer now").
+			OnClick(func() { a.steerQueued(chat, row) })
+		glyphButton(c, iconCompose, "Edit queued message", "Edit").
+			OnClick(func() { a.editQueued(chat, row) })
+		glyphButton(c, iconTrash, "Delete queued message", "Delete").
+			OnClick(func() { a.deleteQueued(chat, row) })
 	})
 }
 

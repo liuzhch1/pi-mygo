@@ -45,9 +45,18 @@ type persistedInputDraft struct {
 	ProjectPath string `json:"projectPath"`
 	SessionPath string `json:"sessionPath,omitempty"`
 	Text        string `json:"text"`
+	// Pending holds the messages queued for the chat's next turn.
+	Pending []queuedMessage `json:"pending,omitempty"`
 }
 
 type Project = pi.Project
+
+// queuedMessage is a message waiting for a turn: pi holds it while it runs, or
+// the app keeps it for the next turn.
+type queuedMessage struct {
+	Text     string `json:"text"`
+	Behavior string `json:"behavior"` // "steer" or "followUp"
+}
 
 type chatState struct {
 	ID          string
@@ -59,7 +68,8 @@ type chatState struct {
 	Collapsed      map[string]bool
 	ExpandedBlocks map[string]bool
 	Running        bool
-	Loading        bool
+	Loading        bool // the chat is reading its history
+	Starting       bool // pi has the turn but has not streamed it yet
 	Status         string
 	Error          string
 	LiveID         string
@@ -69,18 +79,28 @@ type chatState struct {
 	BranchBusy     bool
 	BranchError    string
 	InputDraft     string
+	Queue          pi.Queue
+	// Pending is what the app keeps for the chat's next turn: a queue restored
+	// from the last launch, or what pi held when it went away.
+	Pending []queuedMessage
+	// queueScroll follows the newest queued message as the list grows.
+	queueScroll ui.ScrollState
+	// draftCaretEnd puts the caret after the text the app puts in the composer.
+	draftCaretEnd bool
 
 	client          *pi.Client
 	clientReady     chan struct{}
 	clientErr       error
 	generation      int64
 	loadToken       int64
+	stopRequested   atomic.Bool // a turn still handed to pi stops before its prompt
 	lastUsed        time.Time
 	loaded          bool
 	loadedAt        time.Time
 	mtimeMS         float64
 	size            int64
 	pendingUserID   string
+	pendingSteers   []pi.Message
 	liveAssistantID string
 	openMessageID   string
 	modelKey        string
@@ -330,14 +350,16 @@ func (a *app) loadPersisted() {
 			}
 			for _, draft := range state.InputDrafts {
 				projectPath := pi.CanonicalProjectPath(draft.ProjectPath)
-				if !seen[projectPath] || draft.Text == "" {
+				if !seen[projectPath] || (draft.Text == "" && len(draft.Pending) == 0) {
 					continue
 				}
 				id, path := newChatID(projectPath), ""
 				if draft.SessionPath != "" {
 					id, path = draft.SessionPath, draft.SessionPath
 				}
-				a.ensureChat(id, projectPath, path).InputDraft = draft.Text
+				chat := a.ensureChat(id, projectPath, path)
+				chat.InputDraft, chat.Pending = draft.Text, draft.Pending
+				a.ensurePendingSteerBubbles(chat)
 			}
 			pi.SeedSessionCache(a.sessions)
 		}
@@ -369,11 +391,12 @@ func (a *app) persist() {
 		ExpandedProjects: mapKeys(a.expandedProjects), ArchivedSessions: mapKeys(a.archivedSessions),
 	}
 	for _, chat := range a.chats {
-		if chat.ProjectPath != "" && chat.InputDraft != "" {
-			state.InputDrafts = append(state.InputDrafts, persistedInputDraft{
-				ProjectPath: chat.ProjectPath, SessionPath: chat.Path, Text: chat.InputDraft,
-			})
+		if chat.ProjectPath == "" || (chat.InputDraft == "" && len(chat.Pending) == 0) {
+			continue
 		}
+		state.InputDrafts = append(state.InputDrafts, persistedInputDraft{
+			ProjectPath: chat.ProjectPath, SessionPath: chat.Path, Text: chat.InputDraft, Pending: chat.Pending,
+		})
 	}
 	sort.Strings(state.RemovedProjects)
 	sort.Strings(state.ExpandedProjects)
@@ -721,6 +744,7 @@ func (a *app) applyHistory(chat *chatState, messages []pi.Message, tree []*pi.Tr
 	chat.BranchLeafID = leaf
 	chat.BranchBusy, chat.BranchError = false, ""
 	chat.loaded, chat.loadedAt = true, time.Now()
+	a.restoreSteerBubbles(chat)
 }
 
 func (a *app) loadHistoryFromPi(chat *chatState, token int64) {
@@ -872,6 +896,11 @@ func (a *app) close() {
 	a.closed = true
 	if a.draftPersistTimer != nil {
 		a.draftPersistTimer.Stop()
+	}
+	// What pi still holds moves into each chat's pending list, which is what
+	// the next launch reads back.
+	for _, chat := range a.chats {
+		a.adoptQueue(chat)
 	}
 	if a.storePath != "" {
 		a.persist()
@@ -1086,6 +1115,10 @@ func (a *app) evictClients() {
 }
 
 func (a *app) closeChatClient(chat *chatState) {
+	// What pi still holds waits for the chat's next turn.
+	if a.adoptQueue(chat) {
+		a.persist()
+	}
 	chat.generation++
 	chat.clientReady = nil
 	if chat.client != nil {
@@ -1127,7 +1160,12 @@ func (a *app) ensureClient(chat *chatState) (*pi.Client, error) {
 				}
 				chat.client = nil
 				chat.liveAssistantID = ""
-				chat.Running, chat.Loading, chat.LiveID = false, false, ""
+				chat.Running, chat.Starting, chat.LiveID = false, false, ""
+				// pi goes with its queue, so what it still held waits for the
+				// chat's next turn instead of disappearing with it.
+				if a.adoptQueue(chat) {
+					a.persist()
+				}
 				chat.Error = err.Error()
 			})
 		},
@@ -1194,22 +1232,34 @@ func readChatContext(ctx context.Context, client *pi.Client) (chatContext, error
 }
 
 func (a *app) send(chat *chatState, text string) {
+	a.dispatch(chat, text, "")
+}
+
+// steer queues text for the current turn, after its tool calls and before the
+// next model request.
+func (a *app) steer(chat *chatState, text string) {
+	a.dispatch(chat, text, "steer")
+}
+
+// followUp queues text for after the current turn and all its queued work.
+func (a *app) followUp(chat *chatState, text string) {
+	a.dispatch(chat, text, "followUp")
+}
+
+func (a *app) dispatch(chat *chatState, text, behavior string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	if chat == nil || chat == a.blankChat {
-		if a.activeProject == "" && len(a.projects) > 0 {
-			a.activeProject = a.projects[0].Path
-		}
-		if a.activeProject == "" {
-			a.addOpen = true
-			return
-		}
-		a.newChat(a.activeProject)
-		chat = a.activeChat()
+	if chat = a.resolveChat(chat); chat == nil {
+		return
 	}
+	// pi owns the turn until it settles: a steer or follow-up queues once it
+	// streams, and a turn that is still starting keeps the text in the composer.
 	if chat.Running || chat.Loading {
+		if behavior != "" && chat.Running && !chat.Starting {
+			a.queueMessage(chat, text, behavior)
+		}
 		return
 	}
 	chat.ProjectPath = firstNonempty(chat.ProjectPath, a.activeProject)
@@ -1217,8 +1267,59 @@ func (a *app) send(chat *chatState, text string) {
 		a.addOpen = true
 		return
 	}
+	a.startTurn(chat, text)
+}
+
+// resolveChat picks the chat a message belongs to, opening a new one when the
+// blank chat is showing. It reports nil when there is no project to work in.
+func (a *app) resolveChat(chat *chatState) *chatState {
+	if chat != nil && chat != a.blankChat {
+		return chat
+	}
+	if a.activeProject == "" && len(a.projects) > 0 {
+		a.activeProject = a.projects[0].Path
+	}
+	if a.activeProject == "" {
+		a.addOpen = true
+		return nil
+	}
+	a.newChat(a.activeProject)
+	return a.activeChat()
+}
+
+// piDo sends one rpc command to a pi session. pi.Client.Do matches it.
+type piDo func(ctx context.Context, command string, arguments map[string]any, result any) error
+
+// useChosenModel moves pi's session onto the model the composer shows.
+//
+// pi answers set_model with the model it switched to instead of broadcasting a
+// model_changed event, so the reply is folded into the state the UI reads.
+// A session starts on pi's default model, and reading its state before the
+// switch is what dropped the composer back to that default on send.
+func (a *app) useChosenModel(ctx context.Context, do piDo, chosen *pi.Model, state *pi.SessionState) error {
+	if chosen == nil || state == nil {
+		return nil
+	}
+	if state.Model != nil && chosen.Key() == state.Model.Key() {
+		return nil
+	}
+	var applied pi.Model
+	if err := do(ctx, "set_model", map[string]any{"provider": chosen.Provider, "modelId": chosen.ID}, &applied); err != nil {
+		return err
+	}
+	if !applied.Usable() {
+		applied = *chosen
+	}
+	state.Model = &applied
+	return nil
+}
+
+// startTurn runs text as a fresh turn on an idle chat.
+func (a *app) startTurn(chat *chatState, text string) {
 	if chat.Path != "" {
 		delete(a.archivedSessions, chat.Path)
+		// Write to a session and it moves to the top now, not when the turn ends.
+		a.promoteSession(chat)
 	}
 	wasExisting := chat.Path != ""
 	var requestedModel *pi.Model
@@ -1229,17 +1330,32 @@ func (a *app) send(chat *chatState, text string) {
 	optimistic := pi.Message{ID: localID, Role: "user", Content: []pi.ContentBlock{{Type: "text", Text: text}}, Timestamp: time.Now().UnixMilli()}
 	chat.pendingUserID = localID
 	chat.Messages = append(chat.Messages, optimistic)
-	chat.Running, chat.Error, chat.Status = true, "", ""
+	chat.Running, chat.Starting, chat.Error, chat.Status = true, true, "", ""
 	a.appError, chat.InputDraft = "", ""
+	// What the app kept for this chat goes with this turn, the way it would
+	// have gone with the turn it was queued for. It leaves the list once pi
+	// takes it, so a quit until then still restores it.
+	pending := chat.Pending
+	// The next message, steering this turn, is typed in the same box: keep
+	// the focus there rather than on the send button that started the turn.
+	a.draftFocus.Focus()
 	a.persist()
+	var taken []queuedMessage
 	go func() {
 		client, err := a.ensureClient(chat)
-		if err == nil {
-			a.update(func() { chat.Loading = true })
+		// Stopped while pi was still starting: no prompt goes out, and the
+		// turn ends as if it had never been sent.
+		stopped := err == nil && chat.stopRequested.Swap(false)
+		if err == nil && !stopped {
 			ctx, cancel := pi.StartTimeout()
 			defer cancel()
 			var state pi.SessionState
 			err = client.Do(ctx, "get_state", nil, &state)
+			if err == nil {
+				// Switch before anything reads the state, so pi's default model
+				// never reaches the composer.
+				err = a.useChosenModel(ctx, client.Do, requestedModel, &state)
+			}
 			if err == nil {
 				a.update(func() {
 					if state.SessionFile != "" && chat.Path == "" {
@@ -1260,15 +1376,15 @@ func (a *app) send(chat *chatState, text string) {
 						})
 					}
 				}
-				if requestedModel != nil && (state.Model == nil || requestedModel.Key() != state.Model.Key()) {
-					err = client.Do(ctx, "set_model", map[string]any{"provider": requestedModel.Provider, "modelId": requestedModel.ID}, nil)
-				}
 				if err == nil && chat.thinkingChosen && chat.thinkingLevel != "" {
 					err = client.Do(ctx, "set_thinking_level", map[string]any{"level": chat.thinkingLevel}, nil)
 				}
 			}
 			if err == nil {
-				err = client.Do(ctx, "prompt", map[string]any{"message": text}, nil)
+				err = client.Prompt(ctx, text, "")
+			}
+			if err == nil {
+				taken = sendPending(ctx, client, pending)
 			}
 		}
 		if err != nil {
@@ -1278,22 +1394,419 @@ func (a *app) send(chat *chatState, text string) {
 			})
 		}
 		a.update(func() {
-			chat.Loading = false
-			if err != nil {
-				chat.pendingUserID = ""
-				chat.Error, chat.Running = err.Error(), false
-				var messages []pi.Message
-				for _, message := range chat.Messages {
-					if message.ID != localID {
-						messages = append(messages, message)
-					}
-				}
-				chat.Messages = messages
-				chat.InputDraft = text
+			chat.Starting = false
+			chat.stopRequested.Store(false)
+			chat.takePending(taken)
+			if len(taken) > 0 {
 				a.persist()
+			}
+			if err == nil && !stopped {
+				return
+			}
+			chat.pendingUserID = ""
+			chat.Running = false
+			if err != nil {
+				chat.Error = err.Error()
+			}
+			chat.Messages = dropMessage(chat.Messages, localID)
+			a.putInComposer(chat, text)
+			a.persist()
+		})
+		if (err != nil || stopped) && wasExisting {
+			// The turn never reached pi, so the file's mtime decides the order again.
+			a.refreshProject(chat.ProjectPath)
+		}
+	}()
+}
+
+// queueMessage hands text to pi for the running turn. A steer appears in the
+// transcript immediately; follow-up rows come from pi's queue events.
+func (a *app) queueMessage(chat *chatState, text, behavior string) {
+	client := chat.client
+	if client == nil {
+		chat.InputDraft = text
+		return
+	}
+	steerID := ""
+	if behavior == "steer" {
+		steerID = a.addSteerBubble(chat, text)
+	}
+	chat.InputDraft, chat.Error = "", ""
+	a.persist()
+	go func() {
+		ctx, cancel := pi.StartTimeout()
+		defer cancel()
+		err := client.Prompt(ctx, text, behavior)
+		a.update(func() {
+			if err == nil {
+				return
+			}
+			if steerID != "" {
+				chat.removeSteerBubble(steerID)
+			}
+			chat.Error = err.Error()
+			// What pi refused goes back in front of what was typed since.
+			a.putInComposer(chat, text)
+			a.persist()
+		})
+	}()
+}
+
+// prependText puts text before the draft, ahead of what was typed after it.
+func prependText(text, draft string) string {
+	if text = strings.TrimSpace(text); text == "" {
+		return draft
+	}
+	if draft = strings.TrimSpace(draft); draft != "" {
+		text += "\n\n" + draft
+	}
+	return text
+}
+
+// putInComposer puts text ahead of the draft and leaves the caret after it.
+func (a *app) putInComposer(chat *chatState, text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	chat.InputDraft = prependText(text, chat.InputDraft)
+	chat.draftCaretEnd = true
+}
+
+// adoptQueue takes what pi still holds into the app's pending list: pi keeps a
+// queued message only in memory, so it goes with the process.
+func (a *app) adoptQueue(chat *chatState) bool {
+	if len(chat.Queue.Steering) == 0 && len(chat.Queue.FollowUp) == 0 {
+		return false
+	}
+	chat.Pending = append(chat.Pending, queuedMessages(chat.Queue)...)
+	chat.Queue = pi.Queue{}
+	a.ensurePendingSteerBubbles(chat)
+	return true
+}
+
+func (a *app) addSteerBubble(chat *chatState, text string) string {
+	message := pi.Message{
+		ID: a.newMessageID("local"), Role: "user", Timestamp: time.Now().UnixMilli(),
+		Content: []pi.ContentBlock{{Type: "text", Text: text}},
+	}
+	chat.pendingSteers = append(chat.pendingSteers, message)
+	chat.Messages = append(chat.Messages, message)
+	return message.ID
+}
+
+func (chat *chatState) removeSteerBubble(id string) {
+	for i, message := range chat.pendingSteers {
+		if message.ID == id {
+			chat.pendingSteers = append(chat.pendingSteers[:i], chat.pendingSteers[i+1:]...)
+			break
+		}
+	}
+	chat.Messages = dropMessage(chat.Messages, id)
+}
+
+// restoreSteerBubbles puts optimistic steers back after history replaces the
+// transcript, then restores any pending steers loaded without their UI state.
+func (a *app) restoreSteerBubbles(chat *chatState) {
+	chat.Messages = append(chat.Messages, chat.pendingSteers...)
+	a.ensurePendingSteerBubbles(chat)
+}
+
+func (a *app) ensurePendingSteerBubbles(chat *chatState) {
+	available := map[string]int{}
+	for _, message := range chat.pendingSteers {
+		available[messageText(message)]++
+	}
+	for _, item := range chat.Pending {
+		if item.Behavior != "steer" {
+			continue
+		}
+		if available[item.Text] > 0 {
+			available[item.Text]--
+			continue
+		}
+		a.addSteerBubble(chat, item.Text)
+	}
+}
+
+func (chat *chatState) takeSteerBubble(message pi.Message) string {
+	if len(chat.pendingSteers) == 0 {
+		return ""
+	}
+	index := 0
+	text := messageText(message)
+	for i, pending := range chat.pendingSteers {
+		if messageText(pending) == text {
+			index = i
+			break
+		}
+	}
+	id := chat.pendingSteers[index].ID
+	chat.pendingSteers = append(chat.pendingSteers[:index], chat.pendingSteers[index+1:]...)
+	return id
+}
+
+func (chat *chatState) isPendingSteer(id string) bool {
+	for _, message := range chat.pendingSteers {
+		if message.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// queuedMessages lists a queue in delivery order: steering first, then
+// follow-ups, each group keeping its own order.
+func queuedMessages(queue pi.Queue) []queuedMessage {
+	items := make([]queuedMessage, 0, len(queue.Steering)+len(queue.FollowUp))
+	for _, text := range queue.Steering {
+		items = append(items, queuedMessage{Text: text, Behavior: "steer"})
+	}
+	for _, text := range queue.FollowUp {
+		items = append(items, queuedMessage{Text: text, Behavior: "followUp"})
+	}
+	return items
+}
+
+// queuedRow is one message of the queue the composer shows, and where the list
+// it comes from keeps it.
+type queuedRow struct {
+	queuedMessage
+	Local bool // in the app's pending list rather than pi's queue
+	Index int  // in the list its source keeps
+}
+
+// queuedRows lists follow-ups kept by the app, then those held by pi. Steers
+// are shown as transcript bubbles instead of queue rows.
+func (chat *chatState) queuedRows() []queuedRow {
+	rows := make([]queuedRow, 0, len(chat.Pending)+len(chat.Queue.FollowUp))
+	for i, item := range chat.Pending {
+		if item.Behavior == "followUp" {
+			rows = append(rows, queuedRow{queuedMessage: item, Local: true, Index: i})
+		}
+	}
+	for i, text := range chat.Queue.FollowUp {
+		rows = append(rows, queuedRow{queuedMessage: queuedMessage{Text: text, Behavior: "followUp"}, Index: i})
+	}
+	return rows
+}
+
+// dropMessage returns the messages without the one with id.
+func dropMessage(messages []pi.Message, id string) []pi.Message {
+	kept := make([]pi.Message, 0, len(messages))
+	for _, message := range messages {
+		if message.ID != id {
+			kept = append(kept, message)
+		}
+	}
+	return kept
+}
+
+func (a *app) deleteQueued(chat *chatState, row queuedRow) {
+	a.draftFocus.Focus()
+	a.removeQueued(chat, row, "")
+}
+
+// editQueued drops a queued message and puts its text back in the composer.
+func (a *app) editQueued(chat *chatState, row queuedRow) {
+	a.draftFocus.Focus()
+	a.removeQueued(chat, row, row.Text)
+}
+
+// steerQueued sends one queued message ahead of the rest: pi takes it as a
+// steer while it runs, and as the next turn when it is idle.
+func (a *app) steerQueued(chat *chatState, row queuedRow) {
+	a.draftFocus.Focus()
+	if row.Local {
+		if chat.Loading {
+			return
+		}
+		chat.Pending = removeQueuedAt(chat.Pending, row.Index)
+		a.persist()
+		a.deliverQueued(chat, row.Text)
+		return
+	}
+	a.rewriteQueue(chat, row, true, "")
+}
+
+// deliverQueued gives a queued message to pi on its own: a steer for the turn
+// that runs, or a turn of its own when pi is idle.
+func (a *app) deliverQueued(chat *chatState, text string) {
+	if chat.Running {
+		a.queueMessage(chat, text, "steer")
+		return
+	}
+	a.dispatch(chat, text, "")
+}
+
+// removeQueued drops one queued message, leaving text in the composer in its
+// place. pi has no command for one message, so its queue is cleared and the
+// others are queued again in delivery order.
+func (a *app) removeQueued(chat *chatState, row queuedRow, text string) {
+	if row.Local {
+		chat.Pending = removeQueuedAt(chat.Pending, row.Index)
+		a.putInComposer(chat, text)
+		a.persist()
+		return
+	}
+	a.rewriteQueue(chat, row, false, text)
+}
+
+// rewriteQueue clears pi's queue, optionally steers the selected message, and
+// replays the rest. Non-empty text is returned to the composer.
+func (a *app) rewriteQueue(chat *chatState, row queuedRow, steer bool, text string) {
+	client := chat.client
+	if client == nil {
+		return
+	}
+	steerID := ""
+	if steer {
+		steerID = a.addSteerBubble(chat, row.Text)
+	}
+	go func() {
+		ctx, cancel := pi.StartTimeout()
+		defer cancel()
+		queue, err := client.ClearQueue(ctx)
+		if err != nil {
+			a.update(func() {
+				if steerID != "" {
+					chat.removeSteerBubble(steerID)
+				}
+				chat.Error = err.Error()
+			})
+			return
+		}
+		// pi may have delivered it before the click: then it is in the column
+		// already, and steering it again would repeat it.
+		selected := hasQueued(queue, row)
+		var steerErr error
+		if steer && selected {
+			steerErr = client.Prompt(ctx, row.Text, "steer")
+		}
+		remaining := queuedMessages(withoutQueued(queue, row))
+		var unsent []queuedMessage
+		for i, item := range remaining {
+			if err := client.Prompt(ctx, item.Text, item.Behavior); err != nil {
+				unsent = remaining[i:]
+				break
+			}
+		}
+		a.update(func() {
+			if steerID != "" && !selected {
+				chat.removeSteerBubble(steerID)
+			}
+			if steerErr != nil {
+				chat.Error = steerErr.Error()
+				chat.Pending = append([]queuedMessage{{Text: row.Text, Behavior: "steer"}}, chat.Pending...)
+			}
+			a.putInComposer(chat, text)
+			if len(unsent) > 0 {
+				// pi did not take these back: they wait for the next turn.
+				chat.Pending = append(unsent, chat.Pending...)
+			}
+			a.persist()
+		})
+	}()
+}
+
+// withoutQueued returns the queue without the row's message.
+func withoutQueued(queue pi.Queue, row queuedRow) pi.Queue {
+	if !hasQueued(queue, row) {
+		return queue
+	}
+	texts := queue.Steering
+	if row.Behavior == "followUp" {
+		texts = queue.FollowUp
+	}
+	texts = append(append([]string{}, texts[:row.Index]...), texts[row.Index+1:]...)
+	if row.Behavior == "followUp" {
+		queue.FollowUp = texts
+	} else {
+		queue.Steering = texts
+	}
+	return queue
+}
+
+// hasQueued reports whether the queue still holds the row's message.
+func hasQueued(queue pi.Queue, row queuedRow) bool {
+	texts := queue.Steering
+	if row.Behavior == "followUp" {
+		texts = queue.FollowUp
+	}
+	return row.Index >= 0 && row.Index < len(texts)
+}
+
+func removeQueuedAt(items []queuedMessage, index int) []queuedMessage {
+	if index < 0 || index >= len(items) {
+		return items
+	}
+	kept := make([]queuedMessage, 0, len(items)-1)
+	kept = append(kept, items[:index]...)
+	return append(kept, items[index+1:]...)
+}
+
+// sendPending queues the messages the app kept for a turn pi has just taken,
+// oldest first. It returns the ones pi accepted.
+func sendPending(ctx context.Context, client *pi.Client, pending []queuedMessage) []queuedMessage {
+	for i, item := range pending {
+		if err := client.Prompt(ctx, item.Text, item.Behavior); err != nil {
+			return pending[:i]
+		}
+	}
+	return pending
+}
+
+// takePending drops from the app's list the messages pi took.
+func (chat *chatState) takePending(taken []queuedMessage) {
+	for _, item := range taken {
+		for i, kept := range chat.Pending {
+			if kept == item {
+				chat.Pending = removeQueuedAt(chat.Pending, i)
+				break
+			}
+		}
+	}
+}
+
+// stopTurn aborts the turn and keeps pi's queue for the chat's next turn: an
+// abort leaves queued messages in the session and pi keeps running them.
+func (a *app) stopTurn(chat *chatState) {
+	client := chat.client
+	if client == nil {
+		a.adoptQueue(chat)
+		chat.Running, chat.Starting, chat.Status, chat.LiveID = false, false, "", ""
+		a.persist()
+		return
+	}
+	go func() {
+		ctx, cancel := pi.StartTimeout()
+		defer cancel()
+		queue, clearErr := client.ClearQueue(ctx)
+		abortErr := client.Do(ctx, "abort", nil, nil)
+		a.update(func() {
+			if clearErr == nil {
+				chat.Queue = queue
+			}
+			// What pi held waits for the next turn rather than dying with the
+			// abort.
+			a.adoptQueue(chat)
+			a.persist()
+			if err := firstError(clearErr, abortErr); err != nil {
+				chat.Error = err.Error()
+			}
+			if chat.Running {
+				chat.Running, chat.Starting, chat.Status, chat.LiveID = false, false, "", ""
 			}
 		})
 	}()
+}
+
+func firstError(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func firstNonempty(values ...string) string {
@@ -1306,24 +1819,19 @@ func firstNonempty(values ...string) string {
 }
 
 func (a *app) stop(chat *chatState) {
-	if chat.client == nil || !chat.Running {
+	if !chat.Running {
+		return
+	}
+	if chat.client == nil {
+		// pi has not been sent the turn yet, so it stops before the prompt
+		// instead of aborting a run that does not exist.
+		chat.stopRequested.Store(true)
 		return
 	}
 	chat.Status = "Stopping…"
-	client := chat.client
-	go func() {
-		ctx, cancel := pi.StartTimeout()
-		defer cancel()
-		err := client.Do(ctx, "abort", nil, nil)
-		a.update(func() {
-			if err != nil {
-				chat.Error = err.Error()
-			}
-			if chat.Running {
-				chat.Running, chat.Status, chat.LiveID = false, "", ""
-			}
-		})
-	}()
+	// Clear first: an abort leaves queued messages in the session and pi
+	// keeps running them.
+	a.stopTurn(chat)
 }
 
 func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
@@ -1333,33 +1841,45 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 	chat.lastUsed = time.Now()
 	switch event.Type {
 	case "agent_start", "turn_start":
-		chat.Running, chat.Status = true, ""
+		chat.Running, chat.Starting, chat.Status = true, false, ""
 	case "message_start":
 		if event.Message == nil {
 			return
 		}
 		raw := *event.Message
-		if raw.Role == "user" && chat.pendingUserID != "" {
+		if raw.Role == "user" {
 			id := chat.pendingUserID
-			chat.openMessageID = id
-			for i := range chat.Messages {
-				if chat.Messages[i].ID == id {
-					raw.ID = id
-					chat.Messages[i] = raw
+			if id != "" {
+				chat.pendingUserID = ""
+			} else {
+				id = chat.takeSteerBubble(raw)
+			}
+			if id != "" {
+				chat.openMessageID = id
+				raw.ID = id
+				found := false
+				for i := range chat.Messages {
+					if chat.Messages[i].ID == id {
+						chat.Messages[i] = raw
+						found = true
+						break
+					}
 				}
+				if !found {
+					chat.Messages = append(chat.Messages, raw)
+				}
+				a.refreshBranchTreeLater(chat)
+				return
 			}
-			chat.pendingUserID = ""
-			a.refreshBranchTreeLater(chat)
-		} else {
-			id := a.newMessageID(raw.Role)
-			if raw.Role == "assistant" {
-				id = a.newMessageID("assistant")
-				chat.liveAssistantID, chat.LiveID = id, id
-			}
-			chat.openMessageID = id
-			raw.ID = id
-			chat.Messages = append(chat.Messages, raw)
 		}
+		id := a.newMessageID(raw.Role)
+		if raw.Role == "assistant" {
+			id = a.newMessageID("assistant")
+			chat.liveAssistantID, chat.LiveID = id, id
+		}
+		chat.openMessageID = id
+		raw.ID = id
+		chat.Messages = append(chat.Messages, raw)
 	case "message_update":
 		if chat.liveAssistantID != "" {
 			chat.Messages = event.Apply(chat.Messages, chat.liveAssistantID)
@@ -1408,7 +1928,7 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 				if err != nil {
 					return
 				}
-				if generation == chat.generation && chat.Running && chat.Status == "" && !state.IsStreaming && !state.IsCompacting {
+				if generation == chat.generation && chat.Running && chat.Status == "" && !state.IsStreaming && !state.IsCompacting && state.PendingCount == 0 {
 					a.settleChat(chat)
 				}
 			})
@@ -1443,6 +1963,8 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 		chat.ToolRuns[event.ToolCallID] = run
 	case "agent_settled":
 		a.settleChat(chat)
+	case "queue_update":
+		chat.Queue = pi.Queue{Steering: event.Steering, FollowUp: event.FollowUp}
 	case "auto_retry_start":
 		chat.Status = fmt.Sprintf("Retrying · attempt %d", event.Attempt)
 		if event.MaxAttempts > 0 {
@@ -1475,7 +1997,8 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 
 func (a *app) settleChat(chat *chatState) {
 	chat.liveAssistantID = ""
-	chat.Running, chat.LiveID, chat.Status = false, "", ""
+	chat.Running, chat.Starting, chat.LiveID, chat.Status = false, false, "", ""
+	chat.Queue = pi.Queue{}
 	collapseAllWork(chat)
 	a.refreshBranchTreeLater(chat)
 	a.bumpSession(chat)
@@ -1486,21 +2009,36 @@ func (a *app) bumpSession(chat *chatState) {
 	if chat.ProjectPath == "" || chat.Path == "" {
 		return
 	}
-	list := a.sessions[chat.ProjectPath]
-	for i, session := range list {
-		if session.Path == chat.Path {
-			if session.Title == "New chat" {
-				a.refreshProject(chat.ProjectPath)
-				return
-			}
-			session.Modified = time.Now().UnixMilli()
-			list = append([]pi.Session{session}, append(list[:i], list[i+1:]...)...)
-			a.sessions[chat.ProjectPath] = list
-			a.persist()
+	for _, session := range a.sessions[chat.ProjectPath] {
+		if session.Path == chat.Path && session.Title == "New chat" {
+			a.refreshProject(chat.ProjectPath)
 			return
 		}
 	}
+	if a.promoteSession(chat) {
+		a.persist()
+		return
+	}
 	a.refreshProject(chat.ProjectPath)
+}
+
+// promoteSession moves chat's session to the front of its project list and
+// stamps it as used now. The sidebar follows the action instead of waiting for
+// the scan that runs after a turn.
+func (a *app) promoteSession(chat *chatState) bool {
+	if chat.ProjectPath == "" || chat.Path == "" {
+		return false
+	}
+	list := a.sessions[chat.ProjectPath]
+	for i, session := range list {
+		if session.Path != chat.Path {
+			continue
+		}
+		session.Modified = time.Now().UnixMilli()
+		a.sessions[chat.ProjectPath] = append([]pi.Session{session}, append(list[:i], list[i+1:]...)...)
+		return true
+	}
+	return false
 }
 
 func (a *app) refreshBranchTreeLater(chat *chatState) {
@@ -1769,6 +2307,8 @@ func (a *app) saveEditedMessage() {
 	edit.Saving = true
 	chat.BranchBusy, chat.BranchError = true, ""
 	delete(a.archivedSessions, chat.Path)
+	pending := chat.Pending
+	var taken []queuedMessage
 	go func() {
 		client, err := a.ensureClient(chat)
 		if err == nil {
@@ -1790,10 +2330,13 @@ func (a *app) saveEditedMessage() {
 					a.applyHistory(chat, context.messages, context.tree, context.leaf)
 					chat.pendingUserID = localID
 					chat.Messages = append(chat.Messages, pi.Message{ID: localID, Role: "user", Content: []pi.ContentBlock{{Type: "text", Text: text}}, Timestamp: time.Now().UnixMilli()})
-					chat.Running, chat.Loading = true, false
+					chat.Running, chat.Starting = true, true
 					a.edit = nil
 				})
-				err = client.Do(ctx, "prompt", map[string]any{"message": text}, nil)
+				err = client.Prompt(ctx, text, "")
+			}
+			if err == nil {
+				taken = sendPending(ctx, client, pending)
 			}
 			if err != nil && previousLeaf != "" {
 				if _, restoreErr := navigateTreeTarget(ctx, client, previousLeaf); restoreErr == nil {
@@ -1803,20 +2346,18 @@ func (a *app) saveEditedMessage() {
 				}
 			}
 			a.update(func() {
-				chat.BranchBusy = false
+				chat.BranchBusy, chat.Starting = false, false
+				chat.takePending(taken)
+				if len(taken) > 0 {
+					a.persist()
+				}
 				if err != nil {
 					chat.pendingUserID = ""
 					chat.Running, chat.Error = false, err.Error()
 					if a.edit == nil {
 						a.edit = &messageEdit{ChatID: edit.ChatID, MessageID: edit.MessageID, Draft: text}
 					}
-					var messages []pi.Message
-					for _, message := range chat.Messages {
-						if message.ID != localID {
-							messages = append(messages, message)
-						}
-					}
-					chat.Messages = messages
+					chat.Messages = dropMessage(chat.Messages, localID)
 				}
 			})
 			return
@@ -1927,7 +2468,7 @@ func (a *app) loadChatContextAfterFork(chat *chatState, client *pi.Client) {
 			}
 			a.applyClientState(chat, context.state)
 			a.applyHistory(chat, context.messages, context.tree, context.leaf)
-			chat.Running, chat.Loading, chat.LiveID = false, false, ""
+			chat.Running, chat.Starting, chat.Loading, chat.LiveID = false, false, false, ""
 			chat.pendingUserID, chat.liveAssistantID, chat.openMessageID = "", "", ""
 			chat.VisibleCount = pageSize
 			a.edit = nil
