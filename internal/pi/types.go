@@ -108,10 +108,18 @@ type ContentBlock struct {
 	Type         string         `json:"type"`
 	Text         string         `json:"text,omitempty"`
 	Thinking     string         `json:"thinking,omitempty"`
+	Data         string         `json:"data,omitempty"`
+	MimeType     string         `json:"mimeType,omitempty"`
 	ID           string         `json:"id,omitempty"`
 	Name         string         `json:"name,omitempty"`
 	Arguments    map[string]any `json:"arguments,omitempty"`
 	RawArguments string         `json:"-"`
+}
+
+type Image struct {
+	Type     string `json:"type"`
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
 }
 
 type Message struct {
@@ -169,13 +177,7 @@ func ParseContent(data []byte) []ContentBlock {
 	}
 	var blocks []ContentBlock
 	if json.Unmarshal(data, &blocks) == nil {
-		out := blocks[:0]
-		for _, block := range blocks {
-			if block.Type != "image" && block.Type != "audio" && block.Type != "file" {
-				out = append(out, block)
-			}
-		}
-		return out
+		return blocks
 	}
 	return nil
 }

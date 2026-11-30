@@ -562,10 +562,13 @@ func (c *Client) Do(ctx context.Context, command string, arguments map[string]an
 // Prompt sends text and queues it for the running turn when behavior is
 // "steer" or "followUp". pi ignores the behavior when idle, so the race settles
 // as a fresh run. Pending queue state arrives as queue_update events.
-func (c *Client) Prompt(ctx context.Context, text, behavior string) error {
+func (c *Client) Prompt(ctx context.Context, text, behavior string, images []Image) error {
 	arguments := map[string]any{"message": text}
 	if behavior != "" {
 		arguments["streamingBehavior"] = behavior
+	}
+	if len(images) > 0 {
+		arguments["images"] = images
 	}
 	return c.Do(ctx, "prompt", arguments, nil)
 }

@@ -1,14 +1,20 @@
 package app
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/liuzhch1/pi-mygo/internal/pi"
@@ -66,6 +72,9 @@ func (a *app) View(c *ui.Context) {
 	})
 	if a.addOpen {
 		a.addProjectDialog(c)
+	}
+	if a.imagePreview != nil && a.imagePreview.open {
+		a.imagePreviewDialog(c, width)
 	}
 }
 
@@ -355,7 +364,7 @@ func (a *app) sessionTitle(chat *chatState) string {
 	}
 	for _, message := range chat.Messages {
 		if message.Role == "user" {
-			return pi.CleanTitle(messageText(message))
+			return pi.CleanTitle(userMessageText(message))
 		}
 	}
 	return "New chat"
@@ -397,6 +406,9 @@ func (a *app) conversation(c *ui.Context, chat *chatState) {
 	chat.list.Key = func(i int) any { return items[i].ID }
 	chat.list.Label = func(i int) string {
 		if len(items[i].Messages) > 0 {
+			if items[i].Kind == itemUser {
+				return pi.CleanTitle(userMessageText(items[i].Messages[0]))
+			}
 			return pi.CleanTitle(messageText(items[i].Messages[0]))
 		}
 		return "Assistant turn"
@@ -461,9 +473,10 @@ func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 		messageRow := ui.Column(c).AlignSelf(ui.End).MaxWidth(650).Gap(3)
 		hovered := messageRow.Hovered()
 		messageRow.Children(func() {
+			a.messageImages(c, message)
 			bubble := ui.Column(c).AlignSelf(ui.End).Padding(9, 13).Radius(17).Background(t.Surface)
 			bubble.Children(func() {
-				ui.Text(c, messageText(message)).FontSize(14.5).LineHeight(1.5).Selectable()
+				ui.Text(c, userMessageText(message)).FontSize(14.5).LineHeight(1.5).Selectable()
 			})
 			bubble.ContextMenu(func(m *ui.Menu) {
 				if m.Item("Copy message").Chosen() {
@@ -499,6 +512,75 @@ func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 					ui.Text(c, stamp).FontSize(10.5).TextColor(t.TextMuted).Margin(0, 0, 0, 3)
 				}
 			})
+		})
+	})
+}
+
+func userMessageText(message pi.Message) string {
+	parts := make([]string, 0, len(message.Content))
+	for _, block := range message.Content {
+		if block.Type != "text" || block.Text == "" {
+			continue
+		}
+		var lines []string
+		for line := range strings.Lines(block.Text) {
+			if strings.HasPrefix(strings.TrimSpace(line), "[Image: ") {
+				continue
+			}
+			lines = append(lines, line)
+		}
+		if text := strings.TrimSpace(strings.Join(lines, "")); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (a *app) messageImages(c *ui.Context, message pi.Message) {
+	for i, block := range message.Content {
+		if block.Type != "image" || block.Data == "" {
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(block.Data)
+		if err != nil {
+			continue
+		}
+		source, err := ui.DecodeImage(data)
+		if err != nil {
+			continue
+		}
+		image := ui.Image(c.Key("message-image-"+message.ID+fmt.Sprint(i)), source).MaxWidth(320).MaxHeight(320).Fit(ui.Contain).Radius(12).AlignSelf(ui.End).Label("View image attachment").Cursor(ui.CursorPointer)
+		width, height := ui.ImageSize(source)
+		if width > 0 && height > 0 {
+			scale := min(float32(1), 320/width, 320/height)
+			image.Size(width*scale, height*scale)
+		}
+		image.Margin(0, 0, 5, 0)
+		if image.Clicked() {
+			a.imagePreview = &imagePreview{open: true, source: source}
+		}
+	}
+}
+
+func (a *app) imagePreviewDialog(c *ui.Context, windowWidth float32) {
+	preview := a.imagePreview
+	ui.DialogBase(c, &preview.open, func(backdrop, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.45))
+		windowHeight := float32(0)
+		_, windowHeight = c.Size()
+		width, height := ui.ImageSize(preview.source)
+		scale := float32(1)
+		if width > 0 && height > 0 {
+			scale = min(scale, (windowWidth*0.86)/width, (windowHeight*0.78)/height)
+		}
+		panel.Children(func() {
+			ui.Image(c, preview.source).Size(width*scale, height*scale).Fit(ui.Contain).Radius(12).Label("Image preview")
+			close := ui.ButtonBase(c).Label("Close image preview").Tooltip("Close · Esc").Size(28, 28).Radius(14).
+				Background(ui.RGBA(0, 0, 0, 0.65)).Center().Attach(ui.AnchorTopRight, ui.AnchorCenter).Top(-16).Right(-16)
+			close.Children(func() { icon(c, iconClose, 15, ui.Hex("#ffffff")) })
+			if close.Clicked() {
+				preview.open = false
+			}
 		})
 	})
 }
@@ -933,7 +1015,15 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 					ui.Text(c, chat.Error).FontSize(12).TextColor(t.Danger).FillWidth().Padding(0, 2, 8, 2)
 				}
 				a.queueBar(c, chat, p)
-				ui.Column(c).Padding(7, 10).Radius(18).Background(p.field).Border(1, t.Border).Shadow(0, 8, 28, 0, ui.RGBA(0, 0, 0, 0.07)).Children(func() {
+				composer := ui.Column(c).Padding(7, 10).Radius(18).Background(p.field).Border(1, t.Border).Shadow(0, 8, 28, 0, ui.RGBA(0, 0, 0, 0.07))
+				if composer.FileDragOver() {
+					composer.BorderColor(t.Focus)
+				}
+				if paths := composer.DroppedFiles(); enabled && len(paths) > 0 && !chat.pickingImages {
+					a.attachImagePaths(chat, paths)
+				}
+				composer.Children(func() {
+					a.attachments(c, chat)
 					placeholder := "Ask pi to build, debug, or explain…"
 					for _, project := range a.projects {
 						if project.Path == a.activeProject {
@@ -947,6 +1037,25 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 					// Only a box with no chat takes no input: a turn that is still starting
 					// keeps the focus, the caret and what the user types for it.
 					input.Background(ui.Transparent).Border(0, ui.Transparent).Disabled(!enabled)
+					services := c.Services()
+					input.OnPaste(func(string) bool {
+						data := services.ReadClipboardData(transfer.PNG, transfer.FileList, transfer.URIList)
+						if len(data.Items()) == 0 {
+							return false
+						}
+						for _, item := range data.Items() {
+							if bytes, err := item.Read(transfer.PNG); err == nil {
+								a.appendImageData(chat, bytes, "image/png")
+								return true
+							}
+						}
+						paths, err := data.Files()
+						if err == nil && len(paths) > 0 {
+							a.attachImagePaths(chat, paths)
+							return true
+						}
+						return false
+					})
 					if input.Changed() {
 						a.scheduleDraftPersist()
 					}
@@ -982,6 +1091,10 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 						return false
 					})
 					ui.Row(c).Height(30).Gap(7).Padding(0, 0, 0, 2).AlignItems(ui.Center).Children(func() {
+						attach := glyphButton(c, iconPaperclip, "Attach images", "Attach images").Disabled(!enabled || chat.pickingImages)
+						if attach.Clicked() {
+							a.chooseImages(chat)
+						}
 						a.modelPicker(c)
 						a.thinkingPicker(c)
 						if a.gitBranch != "" {
@@ -1000,7 +1113,7 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 								a.stop(chat)
 							}
 						} else {
-							empty := strings.TrimSpace(chat.InputDraft) == ""
+							empty := strings.TrimSpace(chat.InputDraft) == "" && len(chat.Images) == 0
 							send := ui.ButtonBase(c).Label("Send").Tooltip("Send · Enter").Size(30, 30).Radius(15).Background(t.Text).Disabled(!enabled || empty || chat.Loading)
 							send.Children(func() { icon(c, iconArrowUp, 15, t.Background) })
 							if send.Clicked() {
@@ -1012,6 +1125,93 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 			})
 		})
 	})
+}
+
+func (a *app) attachments(c *ui.Context, chat *chatState) {
+	if len(chat.Images) == 0 {
+		return
+	}
+	ui.ScrollHorizontal(c).TrackScroll(&chat.attachmentScroll).FillWidth().Gap(9).Padding(5, 3, 8, 3).Scrollbars(false).Children(func() {
+		for i := range chat.Images {
+			i := i
+			thumbnail := ui.Box(c.Key("attachment-"+fmt.Sprint(i))).Size(68, 68).Radius(9).Background(c.Theme().Surface).Clip().Shrink(0)
+			hovered := thumbnail.Hovered()
+			thumbnail.Children(func() {
+				if i < len(chat.imageSources) && chat.imageSources[i] != nil {
+					ui.Image(c, chat.imageSources[i]).Size(68, 68).Fit(ui.Cover).Radius(9).Clip().Label("Attached image")
+				}
+				if hovered {
+					ui.Box(c).Absolute().Left(0).Top(0).Width(68).Height(68).Background(ui.RGBA(0, 0, 0, 0.12))
+				}
+				remove := ui.ButtonBase(c).Label("Remove attached image").Tooltip("Remove image").Size(16, 16).Radius(8).
+					Background(ui.RGBA(0, 0, 0, 0.65)).Center().Absolute().Top(4).Right(4)
+				if !hovered {
+					remove.Opacity(0)
+				}
+				remove.Children(func() { icon(c, iconClose, 10, ui.Hex("#ffffff")) })
+				remove.OnClick(func() {
+					chat.Images = append(chat.Images[:i:i], chat.Images[i+1:]...)
+					if i < len(chat.imageSources) {
+						chat.imageSources = append(chat.imageSources[:i:i], chat.imageSources[i+1:]...)
+					}
+					a.draftFocus.Focus()
+					a.scheduleDraftPersist()
+				})
+			})
+		}
+	})
+}
+
+func (a *app) chooseImages(chat *chatState) {
+	if chat.pickingImages || a.win == nil {
+		return
+	}
+	chat.pickingImages = true
+	win := a.win
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: win, Title: "Attach images", Multiple: true,
+			Filters: []mygo.FileFilter{{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "gif", "webp", "bmp"}}},
+		})
+		a.update(func() {
+			chat.pickingImages = false
+			if err != nil {
+				chat.Error = err.Error()
+				return
+			}
+			a.attachImagePaths(chat, paths)
+		})
+	}()
+}
+
+func (a *app) attachImagePaths(chat *chatState, paths []string) {
+	for _, path := range paths {
+		go func() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return
+			}
+			mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
+			if !strings.HasPrefix(mimeType, "image/") {
+				mimeType = http.DetectContentType(data)
+			}
+			a.update(func() {
+				a.appendImageData(chat, data, mimeType)
+			})
+		}()
+	}
+}
+
+func (a *app) appendImageData(chat *chatState, data []byte, mimeType string) {
+	source, err := ui.DecodeImage(data)
+	if err != nil || !strings.HasPrefix(mimeType, "image/") {
+		return
+	}
+	chat.Images = append(chat.Images, pi.Image{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: mimeType})
+	chat.imageSources = append(chat.imageSources, source)
+	chat.attachmentScroll.ScrollTo(math.MaxFloat32, 0, ui.Smooth)
+	a.draftFocus.Focus()
+	a.scheduleDraftPersist()
 }
 
 const queueRowHeight = float32(34)

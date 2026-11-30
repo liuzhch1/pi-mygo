@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,9 +43,10 @@ type persistedState struct {
 }
 
 type persistedInputDraft struct {
-	ProjectPath string `json:"projectPath"`
-	SessionPath string `json:"sessionPath,omitempty"`
-	Text        string `json:"text"`
+	ProjectPath string     `json:"projectPath"`
+	SessionPath string     `json:"sessionPath,omitempty"`
+	Text        string     `json:"text"`
+	Images      []pi.Image `json:"images,omitempty"`
 	// Pending holds the messages queued for the chat's next turn.
 	Pending []queuedMessage `json:"pending,omitempty"`
 }
@@ -54,8 +56,9 @@ type Project = pi.Project
 // queuedMessage is a message waiting for a turn: pi holds it while it runs, or
 // the app keeps it for the next turn.
 type queuedMessage struct {
-	Text     string `json:"text"`
-	Behavior string `json:"behavior"` // "steer" or "followUp"
+	Text     string     `json:"text"`
+	Behavior string     `json:"behavior"` // "steer" or "followUp"
+	Images   []pi.Image `json:"images,omitempty"`
 }
 
 type chatState struct {
@@ -63,23 +66,28 @@ type chatState struct {
 	Path        string
 	ProjectPath string
 
-	Messages       []pi.Message
-	ToolRuns       map[string]pi.ToolRun
-	Collapsed      map[string]bool
-	ExpandedBlocks map[string]bool
-	Running        bool
-	Loading        bool // the chat is reading its history
-	Starting       bool // pi has the turn but has not streamed it yet
-	Status         string
-	Error          string
-	LiveID         string
-	VisibleCount   int
-	BranchTree     []*pi.BranchNode
-	BranchLeafID   string
-	BranchBusy     bool
-	BranchError    string
-	InputDraft     string
-	Queue          pi.Queue
+	Messages         []pi.Message
+	ToolRuns         map[string]pi.ToolRun
+	Collapsed        map[string]bool
+	ExpandedBlocks   map[string]bool
+	Running          bool
+	Loading          bool // the chat is reading its history
+	Starting         bool // pi has the turn but has not streamed it yet
+	Status           string
+	Error            string
+	LiveID           string
+	VisibleCount     int
+	BranchTree       []*pi.BranchNode
+	BranchLeafID     string
+	BranchBusy       bool
+	BranchError      string
+	InputDraft       string
+	Images           []pi.Image
+	imageSources     []ui.ImageSource
+	attachmentScroll ui.ScrollState
+	pickingImages    bool
+	queueImages      []queuedMessage
+	Queue            pi.Queue
 	// Pending is what the app keeps for the chat's next turn: a queue restored
 	// from the last launch, or what pi held when it went away.
 	Pending []queuedMessage
@@ -233,6 +241,7 @@ type app struct {
 	thinkingOpen    bool
 	branchesOpen    bool
 	forkingTurnID   string
+	imagePreview    *imagePreview
 
 	chats             map[string]*chatState
 	blankChat         *chatState
@@ -246,6 +255,11 @@ type app struct {
 	persistWG         sync.WaitGroup
 	draftPersistTimer *time.Timer
 	maintenanceCancel context.CancelFunc
+}
+
+type imagePreview struct {
+	open   bool
+	source ui.ImageSource
 }
 
 func newApp() *app {
@@ -352,7 +366,7 @@ func (a *app) loadPersisted() {
 			}
 			for _, draft := range state.InputDrafts {
 				projectPath := pi.CanonicalProjectPath(draft.ProjectPath)
-				if !seen[projectPath] || (draft.Text == "" && len(draft.Pending) == 0) {
+				if !seen[projectPath] || (draft.Text == "" && len(draft.Pending) == 0 && len(draft.Images) == 0) {
 					continue
 				}
 				id, path := newChatID(projectPath), ""
@@ -361,6 +375,7 @@ func (a *app) loadPersisted() {
 				}
 				chat := a.ensureChat(id, projectPath, path)
 				chat.InputDraft, chat.Pending = draft.Text, draft.Pending
+				chat.restoreImages(draft.Images)
 				a.ensurePendingSteerBubbles(chat)
 			}
 			pi.SeedSessionCache(a.sessions)
@@ -393,11 +408,11 @@ func (a *app) persist() {
 		ExpandedProjects: mapKeys(a.expandedProjects), ArchivedSessions: mapKeys(a.archivedSessions),
 	}
 	for _, chat := range a.chats {
-		if chat.ProjectPath == "" || (chat.InputDraft == "" && len(chat.Pending) == 0) {
+		if chat.ProjectPath == "" || (chat.InputDraft == "" && len(chat.Pending) == 0 && len(chat.Images) == 0) {
 			continue
 		}
 		state.InputDrafts = append(state.InputDrafts, persistedInputDraft{
-			ProjectPath: chat.ProjectPath, SessionPath: chat.Path, Text: chat.InputDraft, Pending: chat.Pending,
+			ProjectPath: chat.ProjectPath, SessionPath: chat.Path, Text: chat.InputDraft, Images: chat.Images, Pending: chat.Pending,
 		})
 	}
 	sort.Strings(state.RemovedProjects)
@@ -635,7 +650,7 @@ func (a *app) discardEmptyDraft() {
 		return
 	}
 	chat := a.chats[a.draftChatID]
-	if chat != nil && reusableNewChat(chat) && chat.client == nil && chat.clientReady == nil && chat.InputDraft == "" {
+	if chat != nil && reusableNewChat(chat) && chat.client == nil && chat.clientReady == nil && chat.InputDraft == "" && len(chat.Images) == 0 {
 		delete(a.chats, chat.ID)
 	}
 	a.draftChatID = ""
@@ -1250,7 +1265,7 @@ func (a *app) followUp(chat *chatState, text string) {
 
 func (a *app) dispatch(chat *chatState, text, behavior string) {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	if chat != nil && len(chat.Images) == 0 && text == "" {
 		return
 	}
 	if chat = a.resolveChat(chat); chat == nil {
@@ -1329,7 +1344,8 @@ func (a *app) startTurn(chat *chatState, text string) {
 		requestedModel = a.findModel(a.modelKey)
 	}
 	localID := a.newMessageID("local")
-	optimistic := pi.Message{ID: localID, Role: "user", Content: []pi.ContentBlock{{Type: "text", Text: text}}, Timestamp: time.Now().UnixMilli()}
+	images := chat.takeImages()
+	optimistic := pi.Message{ID: localID, Role: "user", Content: messageContent(text, images), Timestamp: time.Now().UnixMilli()}
 	chat.pendingUserID = localID
 	chat.Messages = append(chat.Messages, optimistic)
 	chat.Running, chat.Starting, chat.Error, chat.Status = true, true, "", ""
@@ -1383,7 +1399,7 @@ func (a *app) startTurn(chat *chatState, text string) {
 				}
 			}
 			if err == nil {
-				err = client.Prompt(ctx, text, "")
+				err = client.Prompt(ctx, text, "", images)
 			}
 			if err == nil {
 				taken = sendPending(ctx, client, pending)
@@ -1412,6 +1428,7 @@ func (a *app) startTurn(chat *chatState, text string) {
 			}
 			chat.Messages = dropMessage(chat.Messages, localID)
 			a.putInComposer(chat, text)
+			chat.restoreImages(images)
 			a.persist()
 		})
 		if (err != nil || stopped) && wasExisting {
@@ -1429,16 +1446,18 @@ func (a *app) queueMessage(chat *chatState, text, behavior string) {
 		chat.InputDraft = text
 		return
 	}
+	images := chat.takeImages()
 	steerID := ""
 	if behavior == "steer" {
-		steerID = a.addSteerBubble(chat, text)
+		steerID = a.addSteerBubble(chat, text, images)
 	}
 	chat.InputDraft, chat.Error = "", ""
+	chat.rememberQueueImages(queuedMessage{Text: text, Behavior: behavior, Images: images})
 	a.persist()
 	go func() {
 		ctx, cancel := pi.StartTimeout()
 		defer cancel()
-		err := client.Prompt(ctx, text, behavior)
+		err := client.Prompt(ctx, text, behavior, images)
 		a.update(func() {
 			if err == nil {
 				return
@@ -1449,6 +1468,7 @@ func (a *app) queueMessage(chat *chatState, text, behavior string) {
 			chat.Error = err.Error()
 			// What pi refused goes back in front of what was typed since.
 			a.putInComposer(chat, text)
+			chat.restoreImages(images)
 			a.persist()
 		})
 	}()
@@ -1474,22 +1494,54 @@ func (a *app) putInComposer(chat *chatState, text string) {
 	chat.draftCaretEnd = true
 }
 
+func messageContent(text string, images []pi.Image) []pi.ContentBlock {
+	content := make([]pi.ContentBlock, 0, len(images)+1)
+	if text != "" {
+		content = append(content, pi.ContentBlock{Type: "text", Text: text})
+	}
+	for _, image := range images {
+		content = append(content, pi.ContentBlock{Type: "image", Data: image.Data, MimeType: image.MimeType})
+	}
+	return content
+}
+
+func (chat *chatState) takeImages() []pi.Image {
+	images := chat.Images
+	chat.Images, chat.imageSources = nil, nil
+	return images
+}
+
+func (chat *chatState) restoreImages(images []pi.Image) {
+	if len(images) == 0 {
+		return
+	}
+	chat.Images = append(images, chat.Images...)
+	chat.imageSources = make([]ui.ImageSource, len(chat.Images))
+	for i, image := range chat.Images {
+		data, err := base64.StdEncoding.DecodeString(image.Data)
+		if err == nil {
+			chat.imageSources[i], _ = ui.DecodeImage(data)
+		}
+	}
+}
+
 // adoptQueue takes what pi still holds into the app's pending list: pi keeps a
 // queued message only in memory, so it goes with the process.
 func (a *app) adoptQueue(chat *chatState) bool {
 	if len(chat.Queue.Steering) == 0 && len(chat.Queue.FollowUp) == 0 {
 		return false
 	}
-	chat.Pending = append(chat.Pending, queuedMessages(chat.Queue)...)
+	chat.Pending = append(chat.Pending, chat.syncQueue(chat.Queue)...)
 	chat.Queue = pi.Queue{}
+	chat.queueImages = nil
 	a.ensurePendingSteerBubbles(chat)
 	return true
 }
 
-func (a *app) addSteerBubble(chat *chatState, text string) string {
+func (a *app) addSteerBubble(chat *chatState, text string, images []pi.Image) string {
 	message := pi.Message{
 		ID: a.newMessageID("local"), Role: "user", Timestamp: time.Now().UnixMilli(),
-		Content: []pi.ContentBlock{{Type: "text", Text: text}},
+		Content: messageContent(text, images),
 	}
 	chat.pendingSteers = append(chat.pendingSteers, message)
 	chat.Messages = append(chat.Messages, message)
@@ -1526,7 +1578,7 @@ func (a *app) ensurePendingSteerBubbles(chat *chatState) {
 			available[item.Text]--
 			continue
 		}
-		a.addSteerBubble(chat, item.Text)
+		a.addSteerBubble(chat, item.Text, item.Images)
 	}
 }
 
@@ -1569,6 +1621,54 @@ func queuedMessages(queue pi.Queue) []queuedMessage {
 	return items
 }
 
+func (chat *chatState) rememberQueueImages(item queuedMessage) {
+	if len(item.Images) > 0 {
+		chat.queueImages = append(chat.queueImages, item)
+	}
+}
+
+func (chat *chatState) queueItems(queue pi.Queue) []queuedMessage {
+	items := queuedMessages(queue)
+	remaining := append([]queuedMessage(nil), chat.queueImages...)
+	for i, item := range items {
+		for j, known := range remaining {
+			if item.Text == known.Text && item.Behavior == known.Behavior {
+				items[i].Images = known.Images
+				remaining = append(remaining[:j:j], remaining[j+1:]...)
+				break
+			}
+		}
+	}
+	return items
+}
+
+func (chat *chatState) syncQueue(queue pi.Queue) []queuedMessage {
+	items := chat.queueItems(queue)
+	chat.queueImages = nil
+	for _, item := range items {
+		chat.rememberQueueImages(item)
+	}
+	return items
+}
+
+func (chat *chatState) takeQueueItem(behavior string, index int) queuedMessage {
+	items := chat.syncQueue(chat.Queue)
+	for i, item := range items {
+		if item.Behavior != behavior {
+			continue
+		}
+		if index == 0 {
+			chat.queueImages = nil
+			for _, kept := range append(items[:i:i], items[i+1:]...) {
+				chat.rememberQueueImages(kept)
+			}
+			return item
+		}
+		index--
+	}
+	return queuedMessage{}
+}
+
 // queuedRow is one message of the queue the composer shows, and where the list
 // it comes from keeps it.
 type queuedRow struct {
@@ -1586,8 +1686,10 @@ func (chat *chatState) queuedRows() []queuedRow {
 			rows = append(rows, queuedRow{queuedMessage: item, Local: true, Index: i})
 		}
 	}
-	for i, text := range chat.Queue.FollowUp {
-		rows = append(rows, queuedRow{queuedMessage: queuedMessage{Text: text, Behavior: "followUp"}, Index: i})
+	for i, item := range chat.queueItems(chat.Queue) {
+		if item.Behavior == "followUp" {
+			rows = append(rows, queuedRow{queuedMessage: item, Index: i})
+		}
 	}
 	return rows
 }
@@ -1624,7 +1726,7 @@ func (a *app) steerQueued(chat *chatState, row queuedRow) {
 		}
 		chat.Pending = removeQueuedAt(chat.Pending, row.Index)
 		a.persist()
-		a.deliverQueued(chat, row.Text)
+		a.deliverQueued(chat, row.queuedMessage)
 		return
 	}
 	a.rewriteQueue(chat, row, true, "")
@@ -1632,12 +1734,13 @@ func (a *app) steerQueued(chat *chatState, row queuedRow) {
 
 // deliverQueued gives a queued message to pi on its own: a steer for the turn
 // that runs, or a turn of its own when pi is idle.
-func (a *app) deliverQueued(chat *chatState, text string) {
+func (a *app) deliverQueued(chat *chatState, item queuedMessage) {
+	chat.restoreImages(item.Images)
 	if chat.Running {
-		a.queueMessage(chat, text, "steer")
+		a.queueMessage(chat, item.Text, "steer")
 		return
 	}
-	a.dispatch(chat, text, "")
+	a.dispatch(chat, item.Text, "")
 }
 
 // removeQueued drops one queued message, leaving text in the composer in its
@@ -1647,6 +1750,7 @@ func (a *app) removeQueued(chat *chatState, row queuedRow, text string) {
 	if row.Local {
 		chat.Pending = removeQueuedAt(chat.Pending, row.Index)
 		a.putInComposer(chat, text)
+		chat.restoreImages(row.Images)
 		a.persist()
 		return
 	}
@@ -1662,7 +1766,7 @@ func (a *app) rewriteQueue(chat *chatState, row queuedRow, steer bool, text stri
 	}
 	steerID := ""
 	if steer {
-		steerID = a.addSteerBubble(chat, row.Text)
+		steerID = a.addSteerBubble(chat, row.Text, row.Images)
 	}
 	go func() {
 		ctx, cancel := pi.StartTimeout()
@@ -1680,14 +1784,19 @@ func (a *app) rewriteQueue(chat *chatState, row queuedRow, steer bool, text stri
 		// pi may have delivered it before the click: then it is in the column
 		// already, and steering it again would repeat it.
 		selected := hasQueued(queue, row)
+		if selected {
+			row.Images = chat.takeQueueItem(row.Behavior, row.Index).Images
+		} else {
+			chat.syncQueue(queue)
+		}
 		var steerErr error
 		if steer && selected {
-			steerErr = client.Prompt(ctx, row.Text, "steer")
+			steerErr = client.Prompt(ctx, row.Text, "steer", row.Images)
 		}
-		remaining := queuedMessages(withoutQueued(queue, row))
+		remaining := chat.syncQueue(withoutQueued(queue, row))
 		var unsent []queuedMessage
 		for i, item := range remaining {
-			if err := client.Prompt(ctx, item.Text, item.Behavior); err != nil {
+			if err := client.Prompt(ctx, item.Text, item.Behavior, item.Images); err != nil {
 				unsent = remaining[i:]
 				break
 			}
@@ -1698,9 +1807,12 @@ func (a *app) rewriteQueue(chat *chatState, row queuedRow, steer bool, text stri
 			}
 			if steerErr != nil {
 				chat.Error = steerErr.Error()
-				chat.Pending = append([]queuedMessage{{Text: row.Text, Behavior: "steer"}}, chat.Pending...)
+				chat.Pending = append([]queuedMessage{row.queuedMessage}, chat.Pending...)
 			}
 			a.putInComposer(chat, text)
+			if selected {
+				chat.restoreImages(row.Images)
+			}
 			if len(unsent) > 0 {
 				// pi did not take these back: they wait for the next turn.
 				chat.Pending = append(unsent, chat.Pending...)
@@ -1750,7 +1862,7 @@ func removeQueuedAt(items []queuedMessage, index int) []queuedMessage {
 // oldest first. It returns the ones pi accepted.
 func sendPending(ctx context.Context, client *pi.Client, pending []queuedMessage) []queuedMessage {
 	for i, item := range pending {
-		if err := client.Prompt(ctx, item.Text, item.Behavior); err != nil {
+		if err := client.Prompt(ctx, item.Text, item.Behavior, item.Images); err != nil {
 			return pending[:i]
 		}
 	}
@@ -1761,12 +1873,24 @@ func sendPending(ctx context.Context, client *pi.Client, pending []queuedMessage
 func (chat *chatState) takePending(taken []queuedMessage) {
 	for _, item := range taken {
 		for i, kept := range chat.Pending {
-			if kept == item {
+			if kept.Text == item.Text && kept.Behavior == item.Behavior && sameImages(kept.Images, item.Images) {
 				chat.Pending = removeQueuedAt(chat.Pending, i)
 				break
 			}
 		}
 	}
+}
+
+func sameImages(left, right []pi.Image) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // stopTurn aborts the turn and keeps pi's queue for the chat's next turn: an
@@ -1849,6 +1973,7 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 			return
 		}
 		raw := *event.Message
+		chat.syncQueue(chat.Queue)
 		if raw.Role == "user" {
 			id := chat.pendingUserID
 			if id != "" {
@@ -1967,6 +2092,7 @@ func (a *app) handleEvent(chat *chatState, generation int64, event pi.Event) {
 		a.settleChat(chat)
 	case "queue_update":
 		chat.Queue = pi.Queue{Steering: event.Steering, FollowUp: event.FollowUp}
+		chat.syncQueue(chat.Queue)
 	case "auto_retry_start":
 		chat.Status = fmt.Sprintf("Retrying · attempt %d", event.Attempt)
 		if event.MaxAttempts > 0 {
@@ -2001,6 +2127,7 @@ func (a *app) settleChat(chat *chatState) {
 	chat.liveAssistantID = ""
 	chat.Running, chat.Starting, chat.LiveID, chat.Status = false, false, "", ""
 	chat.Queue = pi.Queue{}
+	chat.queueImages = nil
 	collapseAllWork(chat)
 	a.refreshBranchTreeLater(chat)
 	a.bumpSession(chat)
@@ -2335,7 +2462,7 @@ func (a *app) saveEditedMessage() {
 					chat.Running, chat.Starting = true, true
 					a.edit = nil
 				})
-				err = client.Prompt(ctx, text, "")
+				err = client.Prompt(ctx, text, "", nil)
 			}
 			if err == nil {
 				taken = sendPending(ctx, client, pending)

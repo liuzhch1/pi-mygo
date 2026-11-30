@@ -41,6 +41,7 @@ The build path depends on your platform. Run `go tool mygo build -h` for cross-c
 - Shows recent chats, reveals older chats, and archives chats in app-owned state.
 - Loads existing history directly from session files.
 - Streams assistant Markdown, thinking, tool calls, and tool output.
+- Attaches images from the picker, clipboard, or drag and drop, with a horizontally scrolling thumbnail strip and hover-to-remove controls.
 - Keeps background turns running when you switch chats.
 - Steers a running turn with an immediate user bubble marked Queued until pi delivers it, or queues a follow-up for after it finishes. The follow-up queue shows above the composer, one row per message with a Steer that sends it ahead of the queue and its own edit and delete, and scrolls to the newest when it outgrows its box. Nothing queued is lost to a stop, a quit or pi exiting: it survives a restart and goes with the chat's next turn.
 - Pages older transcript entries into view.
