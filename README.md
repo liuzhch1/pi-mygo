@@ -6,7 +6,7 @@ A native desktop interface for the [pi coding agent](https://github.com/earendil
 
 - Go 1.27 or later.
 - `pi` installed for the current user.
-- macOS 12 or later, Windows, or Linux with GTK 3.
+- macOS 13 or later, Windows, or Linux with GTK 3.
 
 The app searches `PATH`, npm, nvm, fnm, bun, pnpm, mise, and Homebrew locations for `pi`. It runs `pi --mode rpc` and uses your existing pi configuration.
 
@@ -50,6 +50,7 @@ The build path depends on your platform. Run `go tool mygo build -h` for cross-c
 - Forks a conversation from an assistant response.
 - Shows the session branch tree and switches branches while pi is idle.
 - Shows the current project's Git branch.
+- Embeds a shell in a resizable pane. Each chat keeps its own terminal tabs and whether its terminal pane is open, which starts closed. Toggle the pane with `Cmd+J` on macOS or `Ctrl+J` elsewhere, or Ctrl+&#96; anywhere. Use the `+` beside the tabs to open one, and the close button on hover or right-click to close a tab.
 - Saves projects, archive state, sidebar size, and window geometry across launches.
 
 The app writes its state to MyGo's per-user data directory. Its branch commands are installed at `~/.pi/pi-mygo/branch-extension.mjs`. Pi session files remain under `~/.pi/agent/sessions`.
@@ -57,6 +58,7 @@ The app writes its state to MyGo's per-user data directory. Its branch commands 
 ## Keyboard shortcuts
 
 - `Cmd+B` on macOS or `Ctrl+B` elsewhere toggles the sidebar.
+- `Cmd+J` on macOS or `Ctrl+J` elsewhere toggles the terminal, as does Ctrl+&#96;.
 - `Cmd+N` on macOS or `Ctrl+N` elsewhere creates a chat in the current project.
 - `Enter` sends a message. While pi is working, it steers the current turn instead. `Shift+Enter` inserts a new line.
 - `Alt+Enter` queues a follow-up for after the current turn finishes, and while pi is idle it inserts a new line as `Shift+Enter` does. `Cmd+Enter` on macOS or `Ctrl+Enter` elsewhere does the same.

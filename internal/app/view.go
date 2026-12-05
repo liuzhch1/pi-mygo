@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -39,6 +40,9 @@ func (a *app) View(c *ui.Context) {
 	}
 	if c.Shortcut(ui.Cmd, ui.KeyN) && a.activeProject != "" {
 		a.newChat(a.activeProject)
+	}
+	if (c.Shortcut(ui.Cmd, ui.KeyJ) || c.Shortcut(ui.Ctrl, ui.KeyBackquote)) && a.activeProject != "" {
+		a.toggleTerminal()
 	}
 	if c.Shortcut(0, ui.KeyEscape) {
 		switch chat := a.activeChat(); {
@@ -289,19 +293,53 @@ func (a *app) content(c *ui.Context, p palette) {
 	t := c.Theme()
 	chat := a.activeChat()
 	ui.Column(c).Grow(1).FillHeight().MinWidth(0).Background(t.Background).Children(func() {
-		a.chatHeader(c, chat, p)
-		ui.Box(c).Height(1).Background(p.line)
-		if a.catalogIssue != "" || a.appError != "" {
-			issue := firstNonempty(a.catalogIssue, a.appError)
-			ui.Text(c, issue).FontSize(12).TextColor(t.Danger).Padding(8, 20).Background(t.Danger.Alpha(0.08)).FillWidth()
+		chatPane := func() {
+			ui.Column(c).Fill().Children(func() {
+				a.chatHeader(c, chat, p)
+				ui.Box(c).Height(1).Background(p.line)
+				if a.catalogIssue != "" || a.appError != "" {
+					issue := firstNonempty(a.catalogIssue, a.appError)
+					ui.Text(c, issue).FontSize(12).TextColor(t.Danger).Padding(8, 20).Background(t.Danger.Alpha(0.08)).FillWidth()
+				}
+				if chat == a.blankChat {
+					a.emptyState(c)
+				} else {
+					a.conversation(c, chat)
+				}
+				a.composer(c, chat, p)
+			})
 		}
-		if chat == a.blankChat {
-			a.emptyState(c)
+		if chat.terminalOpen {
+			a.clampTerminalShare(c)
+			ui.SplitVerticalPercent(c, &a.chatShare, chatPane, func() {
+				a.terminalPane(c, p)
+			}).SplitReset(70).Grow(1).Bind(&a.terminalSplit)
 		} else {
-			a.conversation(c, chat)
+			chatPane()
 		}
-		a.composer(c, chat, p)
 	})
+}
+
+func (a *app) clampTerminalShare(c *ui.Context) {
+	total := a.terminalSplit.Bounds(c).H
+	if total <= 1 {
+		_, height := c.Size()
+		total = height - maxFloat(c.TitleBar().Height, 48)
+	}
+	if total <= 1 {
+		return
+	}
+	maxTerminal := terminalMaxSize
+	if room := total - chatMinHeight; room < maxTerminal {
+		maxTerminal = max(room, terminalMinSize)
+	}
+	maxTerminal = min(maxTerminal, total)
+	minTerminal := min(terminalMinSize, maxTerminal)
+	terminal := min(max(total*(100-a.chatShare)/100, minTerminal), maxTerminal)
+	share := min(max((total-terminal)*100/total, 5), 95)
+	if math.Abs(float64(share-a.chatShare)) > 0.01 {
+		a.chatShare = share
+	}
 }
 
 func (a *app) chatHeader(c *ui.Context, chat *chatState, p palette) {
@@ -326,8 +364,8 @@ func (a *app) chatHeader(c *ui.Context, chat *chatState, p palette) {
 		if !a.sidebarOpen {
 			toggleLabel = "Show sidebar"
 		}
-		toggle := glyphButton(c, iconPanelLeft, toggleLabel, toggleLabel+" · Cmd+B")
-		if toggle.Clicked() {
+		sidebarToggle := glyphButton(c, iconPanelLeft, toggleLabel, toggleLabel+" · Cmd+B")
+		if sidebarToggle.Clicked() {
 			a.toggleSidebar()
 		}
 		ui.Row(c).Grow(1).MinWidth(0).Gap(7).AlignItems(ui.Center).Children(func() {
@@ -350,10 +388,179 @@ func (a *app) chatHeader(c *ui.Context, chat *chatState, p palette) {
 		if chat != a.blankChat && chat.Path != "" {
 			a.branchPicker(c, chat)
 		}
+		terminalLabel := "Show terminal"
+		if chat.terminalOpen {
+			terminalLabel = "Hide terminal"
+		}
+		toggle := glyphButton(c, iconTerminal, terminalLabel, terminalLabel+" · "+terminalShortcutLabel()).Disabled(chat.ProjectPath == "")
+		if toggle.Clicked() {
+			a.toggleTerminal()
+		}
 	})
 	if chat.BranchError != "" {
 		ui.Text(c, chat.BranchError).FontSize(12).TextColor(t.Danger).Padding(0, 16, 6, 16)
 	}
+}
+
+func (a *app) terminalPane(c *ui.Context, p palette) {
+	chat := a.activeChat()
+	state := a.showTerminal(chat)
+	t := c.Theme()
+	ui.Box(c).Height(1).Background(p.line)
+	ui.Column(c).FillWidth().FillHeight().MinHeight(180).Background(p.inset).Children(func() {
+		ui.Row(c).Height(34).Padding(0, 12, 0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+			icon(c, iconTerminal, 13, t.TextMuted)
+			if state == nil {
+				ui.Text(c, "Add a project to open a terminal").FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1).MinWidth(0)
+			} else {
+				a.terminalTabs(c, chat, p)
+				add := glyphButton(c.Key("terminal-add-"+chat.ID), iconPlus, "New terminal tab", "New terminal tab").Shrink(0)
+				if add.Clicked() {
+					if created := a.newTerminalTab(chat); created != nil {
+						a.terminalFocus = created.id
+					}
+				}
+				ui.Box(c.Key("terminal-spacer")).Grow(1)
+				if state.exited {
+					restart := textButton(c, "Restart").AlignSelf(ui.Center).Tooltip("Start a new shell")
+					if restart.Clicked() {
+						a.restartTerminal(chat)
+					}
+				}
+			}
+			close := glyphButton(c, iconClose, "Hide terminal", "Hide terminal · "+terminalShortcutLabel())
+			if close.Clicked() {
+				a.toggleTerminal()
+			}
+		})
+		if !chat.terminalOpen {
+			return
+		}
+		// The header may have switched or added a tab.
+		state = a.showTerminal(chat)
+		if state == nil {
+			ui.Text(c, "Add a project folder to open a shell in it.").FontSize(12).TextColor(t.TextMuted).Padding(0, 16, 12, 16)
+			return
+		}
+		if state.error != "" {
+			retry := textButton(c, "Retry")
+			if retry.Clicked() {
+				a.restartTerminal(chat)
+			}
+			ui.Text(c, state.error).FontSize(12).TextColor(t.Danger).Padding(0, 16, 12, 16)
+			return
+		}
+		terminal.View(c, state.term).Fill().FocusBind(&a.terminalFocus, state.id)
+	})
+}
+
+func (a *app) terminalTabs(c *ui.Context, chat *chatState, p palette) {
+	if chat == nil || len(chat.terminals) == 0 {
+		return
+	}
+	t := c.Theme()
+	if chat.terminalTab >= 0 && chat.terminalTab < len(chat.terminals) {
+		label := terminalTabLabel(chat.terminals[chat.terminalTab])
+		if label != chat.terminalLabel {
+			if chat.terminalTab == len(chat.terminals)-1 && (chat.terminalFollow || chat.terminalScroll.X >= chat.terminalMaxX-0.5) {
+				chat.terminalFollow = true
+			}
+			chat.terminalLabel = label
+		}
+	}
+	if chat.terminalFollow {
+		chat.terminalScroll.X = math.MaxFloat32
+		chat.terminalScroll.Y = 0
+		chat.terminalFollow = false
+	}
+	// Follow the end as tab labels change, unless the user scrolled away.
+	if chat.terminalScroll.MaxX != chat.terminalMaxX {
+		if chat.terminalMaxX > 0 && chat.terminalScroll.X >= chat.terminalMaxX-0.5 {
+			chat.terminalScroll.X = math.MaxFloat32
+		}
+		chat.terminalMaxX = chat.terminalScroll.MaxX
+	}
+	ui.ScrollHorizontal(c).Role(ui.RoleTabList).Label("Terminal tabs").TrackScroll(&chat.terminalScroll).Shrink(1).MinWidth(0).Scrollbars(false).Gap(4).Children(func() {
+		for i, state := range chat.terminals {
+			selected := i == chat.terminalTab
+			label := terminalTabLabel(state)
+			tab := ui.Row(c.Key("terminal-tab-"+state.id)).Focusable().Role(ui.RoleTab).AccessSelected(selected).Label(label).Tooltip(terminalTabTooltip(state)).Height(26).Padding(0, 7).Radius(6).Gap(4).AlignItems(ui.Center).Shrink(0).Cursor(ui.CursorPointer)
+			hovered := tab.Hovered()
+			if selected {
+				tab.Background(p.selected)
+			} else if hovered {
+				tab.Background(t.SurfaceHover)
+			}
+			closed := false
+			tab.Children(func() {
+				color := t.TextMuted
+				if selected {
+					color = t.Text
+				}
+				ui.Text(c, label).FontSize(11.5).TextColor(color).SingleLine()
+				close := smallGlyphButton(c.Key("terminal-close-"+state.id), iconClose, "Close "+label, "Close terminal")
+				show := hovered || tab.FocusVisible() || close.Focused()
+				close.IgnoreInput(!show).AccessHidden(!show)
+				if !show {
+					close.Opacity(0)
+				}
+				if close.Clicked() {
+					a.closeTerminalTab(chat, i)
+					closed = true
+				}
+			})
+			tab.ContextMenu(func(m *ui.Menu) {
+				if m.Item("Close terminal").Chosen() {
+					a.closeTerminalTab(chat, i)
+				}
+			})
+			if !closed && (tab.Clicked() || tab.Shortcut(0, ui.KeyEnter) || tab.Shortcut(0, ui.KeySpace)) {
+				chat.terminalTab = i
+				a.terminalFocus = state.id
+			}
+		}
+	})
+}
+
+func terminalTabLabel(state *terminalState) string {
+	label := state.title
+	if label == "" || label == "Shell exited" {
+		label = fmt.Sprintf("Terminal %d", state.number)
+	}
+	runes := []rune(label)
+	if len(runes) > 24 {
+		label = string(runes[:23]) + "…"
+	}
+	return label
+}
+
+func terminalTabTooltip(state *terminalState) string {
+	tip := fmt.Sprintf("Terminal %d", state.number)
+	if state.title != "" {
+		tip += " · " + state.title
+	}
+	return tip + " · Right-click to close"
+}
+
+func terminalShortcutLabel() string {
+	return shortcutLabel("J") + " · Ctrl+`"
+}
+
+func (a *app) terminalTextKey(k ui.TextKey) bool {
+	if k.Key == ui.KeyBackquote && k.Mods == ui.Ctrl {
+		if a.activeProject != "" {
+			a.toggleTerminal()
+		}
+		return true
+	}
+	return false
+}
+
+func shortcutLabel(key string) string {
+	if ui.Cmd == ui.Super {
+		return "Cmd+" + key
+	}
+	return "Ctrl+" + key
 }
 
 func (a *app) sessionTitle(chat *chatState) string {
@@ -450,6 +657,9 @@ func (a *app) userMessage(c *ui.Context, chat *chatState, message pi.Message) {
 			input := ui.TextAreaBase(c.Key("edit-"+chat.ID+"-"+message.ID), &a.edit.Draft).Label("Edit message").Lines(1, 8).FillWidth().Padding(2).AutoFocus()
 			input.Background(ui.Transparent).Border(0, ui.Transparent).FontSize(14.5)
 			input.OnTextKey(func(k ui.TextKey) bool {
+				if a.terminalTextKey(k) {
+					return true
+				}
 				if k.Key == ui.KeyEnter && k.Mods == 0 && !a.edit.Saving && strings.TrimSpace(k.Text()) != "" {
 					a.edit.Draft = k.Text()
 					a.saveEditedMessage()
@@ -1068,6 +1278,9 @@ func (a *app) composer(c *ui.Context, chat *chatState, p palette) {
 						a.draftFocus.Focus()
 					}
 					input.OnTextKey(func(k ui.TextKey) bool {
+						if a.terminalTextKey(k) {
+							return true
+						}
 						if k.Key != ui.KeyEnter {
 							return false
 						}

@@ -22,6 +22,7 @@ const (
 	iconTrash
 	iconPaperclip
 	iconClose
+	iconTerminal
 )
 
 const iconStyle = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`
@@ -44,10 +45,11 @@ var iconDocuments = [...][]byte{
 	iconTrash:        []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="M4 6.5h16M9.5 6.5V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5M6.5 6.5l.8 12.2a1.5 1.5 0 0 0 1.5 1.3h6.4a1.5 1.5 0 0 0 1.5-1.3l.8-12.2M10.5 10.5v6M13.5 10.5v6"/></svg>`),
 	iconPaperclip:    []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="m20 11-8.2 8.2a5 5 0 0 1-7-7l8.8-8.8a3.5 3.5 0 0 1 5 5l-8.8 8.8a2 2 0 0 1-2.9-2.9L15.6 7"/></svg>`),
 	iconClose:        []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path ` + iconStyle + ` d="m7 7 10 10M17 7 7 17"/></svg>`),
+	iconTerminal:     []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g ` + iconStyle + `><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7.5 9.5 3 2.5-3 2.5M13 15h4"/></g></svg>`),
 }
 
-var iconSVGs = func() [iconClose + 1]*ui.SVG {
-	var result [iconClose + 1]*ui.SVG
+var iconSVGs = func() [iconTerminal + 1]*ui.SVG {
+	var result [iconTerminal + 1]*ui.SVG
 	for name, data := range iconDocuments {
 		result[name] = ui.MustParseSVG(data)
 	}
@@ -65,5 +67,12 @@ func glyphButton(c *ui.Context, name iconName, label, tooltip string) ui.Element
 	button := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Size(26, 26).Radius(6).Center()
 	hoverBackground(c, button)
 	button.Children(func() { icon(c, name, 15, c.Theme().TextMuted) })
+	return button
+}
+
+func smallGlyphButton(c *ui.Context, name iconName, label, tooltip string) ui.Element {
+	button := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Size(16, 16).Radius(4).Center()
+	hoverBackground(c, button)
+	button.Children(func() { icon(c, name, 10, c.Theme().TextMuted) })
 	return button
 }

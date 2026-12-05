@@ -15,19 +15,23 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/liuzhch1/pi-mygo/internal/pi"
 )
 
 const (
-	visibleSessions = 5
-	pageSize        = 50
-	maxChats        = 8
-	maxLiveClients  = 3
-	chatCacheTTL    = 10 * time.Minute
-	clientIdleTTL   = 10 * time.Minute
-	draftSaveDelay  = 400 * time.Millisecond
+	visibleSessions         = 5
+	pageSize                = 50
+	maxChats                = 8
+	maxLiveClients          = 3
+	chatCacheTTL            = 10 * time.Minute
+	clientIdleTTL           = 10 * time.Minute
+	draftSaveDelay          = 400 * time.Millisecond
+	chatMinHeight   float32 = 260
+	terminalMinSize float32 = 200
+	terminalMaxSize float32 = 480
 )
 
 type persistedState struct {
@@ -39,6 +43,7 @@ type persistedState struct {
 	ActiveProject    string                  `json:"activeProject"`
 	ActiveSession    string                  `json:"activeSession"`
 	SidebarWidth     float32                 `json:"sidebarWidth"`
+	ChatShare        float32                 `json:"chatShare,omitempty"`
 	InputDrafts      []persistedInputDraft   `json:"inputDrafts,omitempty"`
 }
 
@@ -59,6 +64,18 @@ type queuedMessage struct {
 	Text     string     `json:"text"`
 	Behavior string     `json:"behavior"` // "steer" or "followUp"
 	Images   []pi.Image `json:"images,omitempty"`
+}
+
+type terminalState struct {
+	id         string
+	number     int
+	term       *terminal.Terminal
+	opts       terminal.Options
+	title      string
+	error      string
+	exited     bool
+	closed     bool  // the tab is gone; late callbacks are ignored
+	generation int64 // the start the callbacks belong to
 }
 
 type chatState struct {
@@ -93,6 +110,16 @@ type chatState struct {
 	Pending []queuedMessage
 	// queueScroll follows the newest queued message as the list grows.
 	queueScroll ui.ScrollState
+	// terminals are the shell tabs of this chat, with terminalTab the one
+	// showing.
+	terminals      []*terminalState
+	terminalTab    int
+	terminalSeq    int
+	terminalScroll ui.ScrollState
+	terminalMaxX   float32
+	terminalFollow bool
+	terminalLabel  string
+	terminalOpen   bool
 	// draftCaretEnd puts the caret after the text the app puts in the composer.
 	draftCaretEnd bool
 
@@ -214,6 +241,7 @@ type app struct {
 	booted            bool
 	sidebarOpen       bool
 	sidebarWidth      float32
+	chatShare         float32
 	sidebarAutoHidden bool
 	windowWasNarrow   bool
 
@@ -242,6 +270,8 @@ type app struct {
 	branchesOpen    bool
 	forkingTurnID   string
 	imagePreview    *imagePreview
+	terminalFocus   string
+	terminalSplit   ui.Handle
 
 	chats             map[string]*chatState
 	blankChat         *chatState
@@ -267,7 +297,7 @@ func newApp() *app {
 		projects: []Project{}, removedProjects: map[string]bool{}, sessions: map[string][]pi.Session{},
 		expandedProjects: map[string]bool{}, archivedSessions: map[string]bool{}, showAllSessions: map[string]bool{},
 		sidebarOpen: true, sidebarWidth: 278, chats: map[string]*chatState{}, jobs: map[string]bool{},
-		blankChat: newChat("", "", ""),
+		blankChat: newChat("", "", ""), chatShare: 70,
 	}
 }
 
@@ -277,6 +307,173 @@ func (a *app) newMessageID(prefix string) string {
 
 func newChatID(projectPath string) string {
 	return "new-chat:" + pi.CanonicalProjectPath(projectPath)
+}
+
+func (a *app) toggleTerminal() {
+	chat := a.activeChat()
+	if chat == nil || chat.ProjectPath == "" {
+		return
+	}
+	chat.terminalOpen = !chat.terminalOpen
+	if chat.terminalOpen {
+		if state := a.showTerminal(chat); state != nil {
+			a.terminalFocus = state.id
+		}
+	}
+}
+
+func (a *app) closeChatTerminals(chat *chatState) {
+	if chat == nil {
+		return
+	}
+	for _, state := range chat.terminals {
+		state.closed = true
+		if a.terminalFocus == state.id {
+			a.terminalFocus = ""
+		}
+		if state.term != nil {
+			state.term.Close()
+		}
+	}
+	chat.terminals = nil
+	chat.terminalTab = 0
+	chat.terminalSeq = 0
+	chat.terminalFollow = false
+	chat.terminalMaxX = 0
+	chat.terminalLabel = ""
+	chat.terminalOpen = false
+}
+
+func (a *app) newTerminalTab(chat *chatState) *terminalState {
+	if chat == nil || chat.ProjectPath == "" {
+		return nil
+	}
+	chat.terminalSeq++
+	state := &terminalState{
+		id:     a.newMessageID("term"),
+		number: chat.terminalSeq,
+		opts: terminal.Options{
+			Dir:              pi.CanonicalProjectPath(chat.ProjectPath),
+			ShellIntegration: true,
+			Padding:          terminal.Padding{X: 10, Y: 6},
+		},
+	}
+	chat.terminals = append(chat.terminals, state)
+	chat.terminalTab = len(chat.terminals) - 1
+	a.startTerminal(state)
+	chat.terminalFollow = true
+	return state
+}
+
+func (a *app) startTerminal(state *terminalState) {
+	state.closed = false
+	state.generation++
+	generation := state.generation
+	opts := state.opts
+	opts.OnTitle = func(title string) {
+		a.update(func() {
+			if state.generation == generation && !state.closed {
+				state.title = pi.CleanTitle(title)
+			}
+		})
+	}
+	opts.OnExit = func(int) {
+		a.update(func() {
+			if state.generation == generation && !state.closed {
+				state.exited = true
+				state.title = "Shell exited"
+			}
+		})
+	}
+	opts.OnKey = func(mods ui.Modifiers, key ui.Key) bool {
+		if state.generation != generation || state.closed {
+			return false
+		}
+		if mods == ui.Ctrl && key == ui.KeyBackquote {
+			a.toggleTerminal()
+			return true
+		}
+		return false
+	}
+	term, err := terminal.New(opts)
+	if err != nil {
+		state.error = err.Error()
+		return
+	}
+	state.term, state.exited, state.title, state.error = term, false, "", ""
+}
+
+func (a *app) showTerminal(chat *chatState) *terminalState {
+	if chat == nil || chat.ProjectPath == "" {
+		return nil
+	}
+	if len(chat.terminals) == 0 {
+		a.newTerminalTab(chat)
+	}
+	if chat.terminalTab < 0 || chat.terminalTab >= len(chat.terminals) {
+		chat.terminalTab = len(chat.terminals) - 1
+	}
+	state := chat.terminals[chat.terminalTab]
+	if state.term != nil || state.error != "" {
+		return state
+	}
+	a.startTerminal(state)
+	return state
+}
+
+func (a *app) restartTerminal(chat *chatState) {
+	state := a.showTerminal(chat)
+	if state == nil {
+		return
+	}
+	if state.term != nil {
+		state.term.Close()
+		state.term = nil
+	}
+	state.error, state.exited, state.title = "", false, ""
+	a.startTerminal(state)
+}
+
+func (a *app) closeTerminalTab(chat *chatState, index int) {
+	if chat == nil || index < 0 || index >= len(chat.terminals) {
+		return
+	}
+	state := chat.terminals[index]
+	state.closed = true
+	if a.terminalFocus == state.id {
+		a.terminalFocus = ""
+	}
+	if state.term != nil {
+		state.term.Close()
+	}
+	active := index == chat.terminalTab
+	chat.terminals = append(chat.terminals[:index], chat.terminals[index+1:]...)
+	if len(chat.terminals) == 0 {
+		chat.terminalTab = 0
+		chat.terminalSeq = 0
+		chat.terminalFollow = false
+		chat.terminalMaxX = 0
+		chat.terminalLabel = ""
+		chat.terminalOpen = false
+		return
+	}
+	switch {
+	case index < chat.terminalTab:
+		chat.terminalTab--
+	case chat.terminalTab >= len(chat.terminals):
+		chat.terminalTab = len(chat.terminals) - 1
+	}
+	if active {
+		a.terminalFocus = chat.terminals[chat.terminalTab].id
+	}
+}
+
+func (a *app) closeTerminals() {
+	for _, chat := range a.chats {
+		a.closeChatTerminals(chat)
+	}
+	a.closeChatTerminals(a.blankChat)
+	a.terminalFocus = ""
 }
 
 func (a *app) activeChat() *chatState {
@@ -364,6 +561,9 @@ func (a *app) loadPersisted() {
 			if state.SidebarWidth >= sidebarMinWidth && state.SidebarWidth <= sidebarMaxWidth {
 				a.sidebarWidth = state.SidebarWidth
 			}
+			if state.ChatShare > 0 && state.ChatShare <= 100 {
+				a.chatShare = state.ChatShare
+			}
 			for _, draft := range state.InputDrafts {
 				projectPath := pi.CanonicalProjectPath(draft.ProjectPath)
 				if !seen[projectPath] || (draft.Text == "" && len(draft.Pending) == 0 && len(draft.Images) == 0) {
@@ -405,6 +605,7 @@ func (a *app) persist() {
 	state := persistedState{
 		Projects: a.projects, RemovedProjects: mapKeys(a.removedProjects), Sessions: a.sessions,
 		ActiveProject: a.activeProject, ActiveSession: a.activeSession, SidebarWidth: a.sidebarWidth,
+		ChatShare:        a.chatShare,
 		ExpandedProjects: mapKeys(a.expandedProjects), ArchivedSessions: mapKeys(a.archivedSessions),
 	}
 	for _, chat := range a.chats {
@@ -651,6 +852,7 @@ func (a *app) discardEmptyDraft() {
 	}
 	chat := a.chats[a.draftChatID]
 	if chat != nil && reusableNewChat(chat) && chat.client == nil && chat.clientReady == nil && chat.InputDraft == "" && len(chat.Images) == 0 {
+		a.closeChatTerminals(chat)
 		delete(a.chats, chat.ID)
 	}
 	a.draftChatID = ""
@@ -931,6 +1133,7 @@ func (a *app) close() {
 			chat.client.Close()
 		}
 	}
+	a.closeTerminals()
 }
 
 func messageText(message pi.Message) string { return pi.TextOf(message) }
@@ -1056,6 +1259,7 @@ func (a *app) addProject(path string) {
 }
 
 func (a *app) removeProject(path string) {
+	path = pi.CanonicalProjectPath(path)
 	a.removedProjects[path] = true
 	var projects []Project
 	for _, project := range a.projects {
@@ -1071,6 +1275,7 @@ func (a *app) removeProject(path string) {
 	delete(a.sessions, path)
 	for id, chat := range a.chats {
 		if chat.ProjectPath == path {
+			a.closeChatTerminals(chat)
 			chat.generation++
 			if chat.client != nil {
 				chat.client.Close()
